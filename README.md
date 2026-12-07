@@ -21,6 +21,31 @@ Dockhand). Multi-tenant dengan RBAC per fitur dan kuota.
 | Admin | User/tenant, feature flag & kuota, audit log, layanan, paket, firewall (ufw), 2FA TOTP, token API (`ck_...`) untuk CI |
 | Bahasa | UI Indonesia & Inggris |
 
+## Instalasi
+
+Server baru dengan **Ubuntu 22.04 / 24.04 atau Debian 12 (x86_64)**, sebagai root. Satu perintah mengunduh rilis terbaru dari
+[Releases](https://github.com/rznurrochman/neximus-cockpit/releases), memeriksa checksum, lalu menjalankan installer:
+
+```bash
+curl -fsSL https://github.com/rznurrochman/neximus-cockpit/releases/latest/download/get.sh | sudo bash -s -- --admin-user andi
+```
+
+Ingin membaca skripnya dulu:
+
+```bash
+curl -fsSLO https://github.com/rznurrochman/neximus-cockpit/releases/latest/download/get.sh
+less get.sh
+sudo bash get.sh --admin-user andi
+```
+
+- Panel terbuka di `https://IP-SERVER:7843/`. Password admin ditanyakan di terminal; bila tidak ada terminal (misalnya lewat
+  `curl | bash` tanpa TTY), password dibuat otomatis dan disimpan di `/root/cockpit-admin-password.txt`.
+- Opsi lain diteruskan ke `scripts/install.sh` (`--panel-port`, `--php "8.3 8.2"`, `--with-postgresql`, `--yes`,
+  `--dry-run`, ...). Opsi milik `get.sh`: `--version v0.1.0`, `--dir /opt/neximus-cockpit`, `--download-only`.
+- **Update:** jalankan perintah yang sama lagi. Rilis disimpan di `/opt/neximus-cockpit/releases/` (tiga terakhir).
+- Manual: unduh `cockpit-<versi>-x86_64.tar.gz` dari Releases, ekstrak, lalu `sudo ./scripts/install.sh --admin-user andi`.
+  Detail lengkap: [docs/INSTALL.md](docs/INSTALL.md).
+
 ## Struktur
 
 ```
@@ -49,7 +74,8 @@ cargo run -p cockpit-api -- serve       # http://127.0.0.1:7800
 cd frontend && npm run dev              # Vite dengan proxy /api ke :7800
 ```
 
-Rilis untuk server (glibc Ubuntu 22.04): `scripts/build-release.sh`. Instalasi: `docs/INSTALL.md`. Migrasi dari
+Rilis untuk server (glibc Ubuntu 22.04): `scripts/build-release.sh`, lalu `scripts/publish-release.sh` untuk menerbitkannya
+sebagai GitHub Release (naikkan dulu `version` di `backend/Cargo.toml`). Instalasi: `docs/INSTALL.md`. Migrasi dari
 aaPanel: langkah-langkah di awal `scripts/migrate-aapanel.sh`.
 
 ## Lisensi

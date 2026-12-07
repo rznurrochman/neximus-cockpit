@@ -48,8 +48,12 @@ fi
 echo "==> package"
 rm -rf "$OUT" && mkdir -p "$OUT/bin"
 cp "$CACHE/target/release/cockpit" "$CACHE/target/release/cockpit-agent" "$CACHE/target/release/cockpit-webmail" "$OUT/bin/"
-cp -r "$ROOT/scripts" "$ROOT/packaging" "$OUT/"
-mkdir -p "$OUT/docs" && cp "$ROOT"/docs/*.md "$OUT/docs/"
+# only what git tracks: local notes about a production server (ignored files) never end up in a public release
+(cd "$ROOT" && git ls-files -z scripts packaging LICENSE README.md 'docs/*.md' | xargs -0 cp --parents -t "$OUT/")
 tar -C "$ROOT/dist" -czf "$OUT.tar.gz" "$(basename "$OUT")"
-echo "==> $OUT.tar.gz"
+# assets of a GitHub release: the tarball, the one-line installer and their checksums
+cp "$ROOT/scripts/get.sh" "$ROOT/dist/get.sh"
+(cd "$ROOT/dist" && sha256sum "$(basename "$OUT").tar.gz" get.sh >SHA256SUMS)
+echo "==> $OUT.tar.gz (+ dist/get.sh, dist/SHA256SUMS)"
 echo "Copy it to the server: scp $OUT.tar.gz root@SERVER:/root/ && ssh root@SERVER 'tar xzf $(basename "$OUT").tar.gz'"
+echo "Or publish it: scripts/publish-release.sh (GitHub release v$VERSION with these assets)"

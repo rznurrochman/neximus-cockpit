@@ -3,6 +3,16 @@
 Supported: Ubuntu 22.04 / 24.04, Debian 12, x86_64, a fresh server or one being migrated from aaPanel
 (see the steps at the top of `scripts/migrate-aapanel.sh`).
 
+## Quick install from GitHub Releases
+
+```bash
+curl -fsSL https://github.com/rznurrochman/neximus-cockpit/releases/latest/download/get.sh | sudo bash -s -- --admin-user andi
+```
+
+`get.sh` checks the OS, downloads the latest release (or `--version vX.Y.Z`) and `SHA256SUMS`, verifies the checksum,
+unpacks it to `/opt/neximus-cockpit/releases/<tag>` (symlink `current`, the three newest kept) and runs
+`scripts/install.sh` with the remaining options. Run it again to update. `--download-only` stops before the installer.
+
 ## Build a release (on your machine)
 
 ```bash

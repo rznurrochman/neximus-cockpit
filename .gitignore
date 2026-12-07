@@ -17,3 +17,5 @@
 !/docs/mockups/screenshots/a-dashboard-1440.png
 !/docs/mockups/screenshots/b-dashboard-1440.png
 !/docs/mockups/screenshots/c-websites.png
+__pycache__/
+*.pyc
