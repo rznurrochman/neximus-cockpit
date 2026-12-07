@@ -63,9 +63,10 @@ main() {
     local base="https://github.com/$repo/releases/download/$version"
 
     say "Neximus Cockpit $version from github.com/$repo"
-    local tmp
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
+    # global (not local): the EXIT trap runs after main has returned
+    TMP_DIR=$(mktemp -d)
+    trap 'rm -rf "${TMP_DIR:-}"' EXIT
+    local tmp=$TMP_DIR
     fetch "$base/$name.tar.gz" "$tmp/$name.tar.gz"
     fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS"
     (cd "$tmp" && grep -E "  $name\.tar\.gz\$" SHA256SUMS | sha256sum -c --quiet -) || die "checksum mismatch: the download is damaged or was changed"
