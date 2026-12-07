@@ -1,0 +1,45 @@
+[Unit]
+Description=Neximus Cockpit root agent (typed system operations for the web panel)
+Documentation=file:///usr/local/share/doc/cockpit/ARCHITECTURE.md
+After=network-online.target
+Wants=network-online.target
+Before=cockpit.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cockpit-agent serve
+# /run/cockpit holds agent.sock; the agent itself sets it to 0750 root:cockpit so only root and the
+# API user can reach the socket (every connection is checked again with SO_PEERCRED).
+RuntimeDirectory=cockpit
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0022
+Restart=on-failure
+RestartSec=2s
+Environment=RUST_LOG=info
+
+# --- Hardening, limited by what the agent must do ---
+# It writes /etc (nginx, php, cron.d, pure-ftpd, letsencrypt), /var/www, /var/lib, runs apt/useradd and
+# switches to tenant users (setuid/setgid for terminals, cron runs, extraction): so no ProtectSystem=strict,
+# no ProtectHome, no NoNewPrivileges, no CapabilityBoundingSet trimming, no PrivateUsers.
+# PrivateTmp is off on purpose: terminals and "run cron job now" must see the real /tmp like any login.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=no
+# Unix sockets (agent, docker, mariadb), IPv4/IPv6 (apt, certbot, Cloudflare), netlink (ip/ss used by
+# package scripts).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+# Children (terminal shells, cron runs, apt) live in this unit's cgroup: on stop, the agent gets SIGTERM first,
+# then whatever remains is killed, so an upgrade cannot leave orphaned root shells behind.
+KillMode=mixed
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

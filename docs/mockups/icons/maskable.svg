@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- full-bleed background, glyph inside the 80% safe zone (Android adaptive / PWA maskable) -->
+  <rect width="512" height="512" fill="#a3e635"/>
+  <g transform="translate(51.2 51.2) scale(.8)"><path d="M96 236a160 160 0 0 1 320 0" fill="none" stroke="#0c1204" stroke-opacity=".28" stroke-width="22" stroke-linecap="round"/><path d="M168 400V184l176 216V184" fill="none" stroke="#0c1204" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/><circle cx="416" cy="236" r="32" fill="#0c1204"/></g>
+</svg>

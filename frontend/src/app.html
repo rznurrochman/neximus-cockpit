@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en" class="dark">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="color-scheme" content="dark light" />
+		<link rel="icon" href="%sveltekit.assets%/favicon.svg" type="image/svg+xml" />
+		<link rel="icon" href="%sveltekit.assets%/favicon.ico" sizes="16x16 32x32 48x48" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/apple-touch-icon.png" />
+		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
+		<meta name="theme-color" content="#08090b" media="(prefers-color-scheme: dark)" />
+		<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)" />
+		<meta name="apple-mobile-web-app-title" content="Cockpit" />
+		<title>Neximus Cockpit</title>
+		<script>
+			try {
+				var t = localStorage.getItem('cockpit.theme');
+				var dark = t ? t === 'dark' : true;
+				document.documentElement.classList.toggle('dark', dark);
+			} catch (e) {}
+		</script>
+		%sveltekit.head%
+	</head>
+	<body data-sveltekit-preload-data="hover">
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>

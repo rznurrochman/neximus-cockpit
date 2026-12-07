@@ -1,0 +1,19 @@
+/frontend/node_modules
+/frontend/build
+/frontend/.svelte-kit
+/backend/target
+*.local
+.env
+/webmail/node_modules
+/webmail/build
+/webmail/.svelte-kit
+/dist
+/.cargo
+# internal notes about the production server (kept locally only)
+/Docs
+/docs/NEXT-FEATURES.md
+/docs/MIGRATION.md
+/docs/mockups/screenshots/*
+!/docs/mockups/screenshots/a-dashboard-1440.png
+!/docs/mockups/screenshots/b-dashboard-1440.png
+!/docs/mockups/screenshots/c-websites.png

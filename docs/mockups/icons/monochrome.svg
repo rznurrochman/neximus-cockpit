@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- single colour (currentColor) for inline UI use, e.g. the rail logo -->
+  <path d="M96 236a160 160 0 0 1 320 0" fill="none" stroke="currentColor" stroke-opacity=".28" stroke-width="22" stroke-linecap="round"/><path d="M168 400V184l176 216V184" fill="none" stroke="currentColor" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/><circle cx="416" cy="236" r="32" fill="currentColor"/>
+</svg>

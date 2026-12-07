@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ikon Cockpit</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+  @font-face { font-family: Inter; src: url(../inter-latin.woff2) format('woff2'); font-weight: 100 900; }
+  :root { --bg: #08090b; --card: #101216; --line: #232831; --text: #e8eaee; --muted: #8b93a1; --accent: #a3e635; }
+  :root[data-theme="light"] { --bg: #f4f5f7; --card: #fff; --line: #e2e5ea; --text: #14161a; --muted: #5b6270; --accent: #65a30d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 Inter, system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  p { color: var(--muted); margin: 0 0 24px; max-width: 720px; }
+  .row { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-end; margin-bottom: 28px; }
+  figure { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  figcaption { font-size: 12px; color: var(--muted); text-align: center; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+  .tab { display: flex; align-items: center; gap: 8px; background: #202124; color: #e8eaed; border-radius: 10px 10px 0 0; padding: 8px 14px; width: 240px; font-size: 13px; }
+  .tab.light { background: #dee1e6; color: #1f1f1f; }
+  .rail { display: flex; align-items: center; gap: 10px; color: var(--accent); }
+  .rail span { color: var(--text); font-weight: 600; }
+  .phone { width: 220px; height: 300px; border-radius: 28px; padding: 22px 18px; background: linear-gradient(160deg, #23324a, #0d1320); display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; align-content: start; }
+  .phone div { aspect-ratio: 1; border-radius: 22%; background: rgba(255,255,255,.12); }
+  .phone img { width: 100%; border-radius: 22%; }
+  table { border-collapse: collapse; font-size: 14px; width: 100%; }
+  td, th { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  code { font-family: ui-monospace, monospace; font-size: 13px; }
+  button { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ikon & favicon Neximus Cockpit</h1>
+  <p>Huruf "N" di dalam busur dial kokpit, dengan titik indikator "live" di ujung dial. Warna lime <code>#a3e635</code> di atas
+    hitam <code>#0c1204</code>, sesuai UI opsi B (Command Center). <button type="button" id="t">Ganti tema halaman</button></p>
+
+  <div class="card">
+    <div class="row">
+      <figure><img src="logo.svg" width="160" height="160" alt="Ikon utama (lime)"><figcaption>Utama · logo.svg</figcaption></figure>
+      <figure><img src="logo-dark.svg" width="160" height="160" alt="Ikon varian gelap"><figcaption>Varian gelap · logo-dark.svg</figcaption></figure>
+      <figure><img src="icon-maskable-512.png" width="160" height="160" alt="Ikon maskable"><figcaption>Maskable (Android/PWA)</figcaption></figure>
+      <figure><img src="favicon.svg" width="64" height="64" alt="Favicon"><figcaption>Favicon 64</figcaption></figure>
+      <figure><img src="favicon.svg" width="32" height="32" alt="Favicon 32"><figcaption>32</figcaption></figure>
+      <figure><img src="favicon.svg" width="16" height="16" alt="Favicon 16"><figcaption>16</figcaption></figure>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div class="tab"><img src="favicon.svg" width="16" height="16" alt="">Dashboard · Neximus Cockpit</div>
+      <div class="tab light"><img src="favicon.svg" width="16" height="16" alt="">Dashboard · Neximus Cockpit</div>
+      <div class="rail"><svg width="32" height="32" viewBox="0 0 512 512" aria-hidden="true">
+          <path d="M96 236a160 160 0 0 1 320 0" fill="none" stroke="currentColor" stroke-opacity=".28" stroke-width="22" stroke-linecap="round"/>
+          <path d="M168 400V184l176 216V184" fill="none" stroke="currentColor" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="416" cy="236" r="32" fill="currentColor"/></svg><span>Neximus Cockpit</span></div>
+    </div>
+    <div class="row">
+      <div class="phone" aria-label="Contoh layar utama HP">
+        <div></div><div></div><img src="apple-touch-icon.png" alt="Ikon di layar HP"><div></div>
+        <div></div><div></div><div></div><div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card scroll">
+    <table>
+      <thead><tr><th>File</th><th>Ukuran</th><th>Dipakai untuk</th></tr></thead>
+      <tbody>
+        <tr><td><code>favicon.svg</code></td><td>vektor</td><td>Tab browser modern (versi sederhana yang tajam di 16–32 px)</td></tr>
+        <tr><td><code>favicon.ico</code></td><td>16, 32, 48</td><td>Browser lama, bookmark</td></tr>
+        <tr><td><code>apple-touch-icon.png</code></td><td>180</td><td>"Add to Home Screen" di iPhone/iPad</td></tr>
+        <tr><td><code>icon-192.png</code>, <code>icon-512.png</code></td><td>192, 512</td><td>PWA manifest (Android, desktop)</td></tr>
+        <tr><td><code>icon-maskable-512.png</code></td><td>512</td><td>Ikon adaptif Android (bentuk bulat/kotak sesuai HP)</td></tr>
+        <tr><td><code>logo.svg</code>, <code>logo-dark.svg</code></td><td>vektor</td><td>Logo di halaman login, dokumentasi</td></tr>
+        <tr><td><code>monochrome.svg</code></td><td>vektor</td><td>Logo satu warna di rail/sidebar (mengikuti warna tema)</td></tr>
+      </tbody>
+    </table>
+  </div>
+</main>
+<script>
+  document.getElementById('t').addEventListener('click', () => {
+    const r = document.documentElement;
+    r.dataset.theme = r.dataset.theme === 'light' ? 'dark' : 'light';
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Neximus Cockpit">
+  <rect width="512" height="512" rx="120" fill="#0b0d10"/>
+  <rect x="8" y="8" width="496" height="496" rx="112" fill="none" stroke="#a3e635" stroke-opacity=".3" stroke-width="4"/>
+  <path d="M96 236a160 160 0 0 1 320 0" fill="none" stroke="#a3e635" stroke-opacity=".28" stroke-width="22" stroke-linecap="round"/><path d="M168 400V184l176 216V184" fill="none" stroke="#a3e635" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/><circle cx="416" cy="236" r="32" fill="#a3e635"/>
+</svg>

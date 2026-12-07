@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup UI Cockpit</title>
+<style>
+  @font-face { font-family: Inter; src: url(./inter-latin.woff2) format('woff2'); font-weight: 100 900; }
+  :root { --bg: #f6f7f9; --card: #fff; --text: #14161a; --muted: #5b6270; --line: #e3e6eb; --accent: #4f46e5; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #0e1013; --card: #171a1f; --text: #eceef1; --muted: #9aa1ad; --line: #2a2f37; --accent: #8b85ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 Inter, system-ui, sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  .lead { color: var(--muted); margin: 0 0 28px; max-width: 760px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+  .card img { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top; border-bottom: 1px solid var(--line); display: block; }
+  .body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
+  .body h2 { font-size: 18px; margin: 0; }
+  .body p { margin: 0; color: var(--muted); font-size: 14px; }
+  ul { margin: 0; padding-left: 18px; font-size: 14px; }
+  li { margin: 2px 0; }
+  .tag { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .actions { margin-top: auto; display: flex; gap: 8px; flex-wrap: wrap; padding-top: 6px; }
+  a.btn { display: inline-flex; align-items: center; padding: 8px 14px; border-radius: 8px; font-weight: 600; font-size: 14px; text-decoration: none; border: 1px solid var(--line); color: var(--text); }
+  a.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  a.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 32px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 14px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .scroll { overflow-x: auto; }
+  .note { color: var(--muted); font-size: 13px; margin-top: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mockup UI Neximus Cockpit (Svelte)</h1>
+  <p class="lead">Tiga arah desain untuk panel versi Svelte. Buka tiap mockup lalu pakai tombol di bar atas untuk pindah layar dan tema.
+    Semua responsif: coba perkecil jendela browser atau buka di HP. Angka di mockup hanya ilustrasi.</p>
+
+  <div class="grid">
+    <article class="card">
+      <img src="screenshots/a-dashboard-1440.png" alt="Mockup A: dashboard terang dengan sidebar berkelompok">
+      <div class="body">
+        <span class="tag">A · Clean Light</span>
+        <h2>Minimalis terang</h2>
+        <p>Gaya Dockhand / Vercel / Linear: banyak ruang kosong, kartu lembut, satu aksen indigo.</p>
+        <ul>
+          <li>Sidebar berkelompok → icon rail (tablet) → tab bar bawah (HP)</li>
+          <li>Paling dekat dengan permintaan awal "simple seperti Dockhand"</li>
+          <li>Perubahan dari UI sekarang: sedang</li>
+        </ul>
+        <div class="actions"><a class="btn primary" href="a-clean-light.html">Buka mockup</a><a class="btn" href="a-clean-light.html?screen=mobile">Tampilan HP</a></div>
+      </div>
+    </article>
+
+    <article class="card">
+      <img src="screenshots/b-dashboard-1440.png" alt="Mockup B: dashboard gelap bento grid">
+      <div class="body">
+        <span class="tag">B · Command Center</span>
+        <h2>Gelap, bento & ⌘K</h2>
+        <p>Dashboard bento-grid yang "hidup" (live), navigasi utama lewat command palette.</p>
+        <ul>
+          <li>Cocok untuk admin yang sering memantau server</li>
+          <li>Command palette: cari & jalankan aksi dari keyboard</li>
+          <li>Perubahan dari UI sekarang: kecil (paling mirip mockup RustPanel yang dipakai sekarang)</li>
+        </ul>
+        <div class="actions"><a class="btn primary" href="b-command-center.html">Buka mockup</a><a class="btn" href="b-command-center.html?screen=mobile">Tampilan HP</a></div>
+      </div>
+    </article>
+
+    <article class="card">
+      <img src="screenshots/c-websites.png" alt="Mockup C: tampilan tiga panel ala Outlook">
+      <div class="body">
+        <span class="tag">C · Workspace</span>
+        <h2>Tiga panel ala Outlook</h2>
+        <p>Modul → daftar → detail di satu layar, senada dengan webmail baru (aksen oranye).</p>
+        <ul>
+          <li>Pindah antar situs/container tanpa ganti halaman</li>
+          <li>HP: daftar → detail dengan tombol kembali</li>
+          <li>Perubahan dari UI sekarang: besar (pola navigasi berubah)</li>
+        </ul>
+        <div class="actions"><a class="btn primary" href="c-workspace.html">Buka mockup</a><a class="btn" href="c-workspace.html?screen=mobile">Tampilan HP</a></div>
+      </div>
+    </article>
+  </div>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Aspek</th><th>A · Clean Light</th><th>B · Command Center</th><th>C · Workspace</th></tr></thead>
+      <tbody>
+        <tr><td>Tema default</td><td>Terang (+ gelap)</td><td>Gelap (+ terang)</td><td>Terang (+ gelap)</td></tr>
+        <tr><td>Navigasi</td><td>Sidebar berkelompok</td><td>Icon rail + ⌘K palette</td><td>Rail modul + panel daftar</td></tr>
+        <tr><td>Kepadatan informasi</td><td>Lega</td><td>Padat</td><td>Sedang</td></tr>
+        <tr><td>Paling cocok untuk</td><td>Admin & tenant umum</td><td>Admin teknis / monitoring</td><td>Mengelola banyak situs & container</td></tr>
+        <tr><td>HP</td><td>Tab bar bawah + sheet "Lainnya"</td><td>Tab bar bawah + tombol ⌘K</td><td>Daftar → detail + tab bar bawah</td></tr>
+        <tr><td>Usaha menerapkan ke Svelte</td><td>Sedang (ganti token & layout)</td><td>Kecil–sedang</td><td>Besar (layout tiga panel di semua modul)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="note">Semua file di folder ini berdiri sendiri (tanpa internet). Screenshot lain ada di <code>screenshots/</code>.
+    Arah juga bisa dicampur, misalnya tampilan A dengan command palette dari B.</p>
+</main>
+</body>
+</html>

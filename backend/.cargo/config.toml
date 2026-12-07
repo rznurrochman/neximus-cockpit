@@ -1,0 +1,4 @@
+# lld links much faster than the default linker. Put a machine-specific `target-dir` in a parent .cargo/config.toml
+# (this repo ignores /.cargo/), e.g. when the checkout sits on a slow disk.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
