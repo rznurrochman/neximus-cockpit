@@ -33,37 +33,17 @@ const PG_LOAD_SH: &str = r#"export PGPASSWORD="${POSTGRES_PASSWORD:-}"; exec psq
 const MY_DUMP_SH: &str = r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}"; D=$(command -v mariadb-dump || command -v mysqldump); exec "$D" -uroot --all-databases --single-transaction --quick --routines --events --triggers --hex-blob"#;
 const MY_LOAD_SH: &str = r#"export MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}"; C=$(command -v mariadb || command -v mysql); exec "$C" -uroot"#;
 
-/// Paths of the server configuration archive (relative to /; missing ones are skipped).
-const CONFIG_PATHS: &[&str] = &[
-    "etc/cockpit",
-    "var/lib/cockpit",
-    "etc/nginx",
-    "etc/letsencrypt",
-    "etc/php",
-    "etc/mysql",
-    "etc/postgresql",
-    "etc/pure-ftpd",
-    "etc/ufw",
-    "etc/fail2ban",
-    "etc/cron.d",
-    "var/spool/cron",
-    "etc/ssh/sshd_config",
-    "etc/ssh/sshd_config.d",
-    "etc/docker/daemon.json",
-    "etc/apache2",
-    "usr/local/lsws/conf",
-    "usr/local/lsws/lsphp85/etc",
-    "var/lib/cockpit-webmail",
-    "etc/hosts",
-    "etc/hostname",
-];
-
 pub fn token(n: usize) -> String {
     let mut b = vec![0u8; n];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut b);
     }
     hex::encode(b)
+}
+
+/// SELinux is on here (RHEL family with a loaded policy).
+fn selinux_on() -> bool {
+    sys::platform().selinux_applicable() && Path::new("/sys/fs/selinux/enforce").exists()
 }
 
 fn now() -> i64 {
@@ -398,12 +378,24 @@ pub(crate) async fn volume_mount(name: &str) -> R<PathBuf> {
 /// DKIM key folder from rspamd's dkim_signing.conf (`path = "/www/server/dkim/$domain/default.private"`).
 pub fn dkim_dir(conf: &str) -> Option<String> {
     for line in conf.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("path") {
-            let v = rest.trim_start().trim_start_matches('=').trim().trim_end_matches(';').trim().trim_matches('"');
-            let dir = v.split('$').next()?.trim_end_matches('/');
+        let mut rest = line;
+        // every `path = "..."` (top level) or `path: "..."` (inside a domain's selectors, as mailx.rs writes it)
+        while let Some(i) = rest.find("path") {
+            let before_ok = rest[..i].chars().last().is_none_or(|c| c.is_whitespace() || c == '{' || c == ';');
+            let after = rest[i + 4..].trim_start();
+            rest = &rest[i + 4..];
+            if !before_ok || !(after.starts_with(':') || after.starts_with('=')) {
+                continue;
+            }
+            let v = after[1..].trim_start();
+            let Some(v) = v.strip_prefix('"').and_then(|v| v.split('"').next()) else { continue };
+            let dir = match v.split_once('$') {
+                Some((before, _)) => before.trim_end_matches('/').to_string(),
+                // a per-domain key file: <dir>/<domain>/<selector>.private
+                None => std::path::Path::new(v).parent().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            };
             if dir.starts_with('/') && dir.len() > 1 {
-                return Some(dir.to_string());
+                return Some(dir);
             }
         }
     }
@@ -550,6 +542,7 @@ pub async fn run(spec: &RunSpec, log: &Log) -> R<Value> {
         items,
         total_size: total,
         encrypted: spec.passphrase.is_some(),
+        platform: Some(fb::SetPlatform::of(sys::platform())),
     };
     write_manifest(&dir, &manifest)?;
     let _ = std::fs::remove_file(dir.join(MARK_RUNNING));
@@ -597,24 +590,25 @@ fn read_manifest(dir: &Path) -> Option<Manifest> {
 }
 
 async fn backup_config(cx: &mut Ctx) {
-    let stage = cx.dir.join(".stage").join("cockpit-extra");
+    let stage = cx.dir.join(".stage").join(fb::CONFIG_EXTRA);
     let res: R<()> = async {
         fsx::ensure_dir(&stage, 0o700, root_owner()).map_err(|e| e.to_string())?;
         let db = Path::new(paths::STATE_DIR).join("cockpit.db");
         if db.exists() {
             sqlite_copy(&db, &stage.join("cockpit.db")).await?;
         }
-        let wm = Path::new("/var/lib/cockpit-webmail/webmail.db");
+        let wm = Path::new("/var/lib/neximus-webmail/webmail.db");
         if wm.exists() {
             if let Err(e) = sqlite_copy(wm, &stage.join("webmail.db")).await {
                 cx.log.line(format!("  webmail.db: {e}"));
             }
         }
-        if let Ok(o) = cmd("dpkg").arg("--get-selections").output().await {
-            let _ = std::fs::write(stage.join("dpkg-selections.txt"), o.stdout);
-        }
-        if let Ok(o) = cmd("apt-mark").arg("showmanual").output().await {
-            let _ = std::fs::write(stage.join("apt-manual.txt"), o.stdout);
+        // package lists (Debian: dpkg selections + apt manual list; RHEL: rpm + dnf user-installed; Arch: pacman
+        // explicit + foreign) and, on RHEL with SELinux, the local SELinux customizations
+        for r in fb::config_records(sys::platform(), selinux_on()) {
+            if let Ok(o) = cmd(r.argv[0]).args(&r.argv[1..]).output().await {
+                let _ = std::fs::write(stage.join(r.file), o.stdout);
+            }
         }
         if sys::which("docker").is_some() {
             if let Ok(o) = cmd("docker").args(["network", "ls", "--format", "{{.Name}} {{.Driver}} {{.Scope}}"]).output().await {
@@ -623,28 +617,28 @@ async fn backup_config(cx: &mut Ctx) {
         }
         let info = json!({"hostname": sys::hostname(), "os": sys::os_release(), "created_at": now()});
         let _ = std::fs::write(stage.join("info.json"), serde_json::to_vec_pretty(&info).unwrap_or_default());
-        let mut names: Vec<String> = CONFIG_PATHS.iter().filter(|p| Path::new("/").join(p).exists()).map(|p| p.to_string()).collect();
+        let mut names: Vec<String> = fb::config_paths(sys::platform()).into_iter().filter(|p| Path::new("/").join(p).exists()).collect();
         // the panel's own units
         if let Ok(rd) = std::fs::read_dir("/etc/systemd/system") {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with("cockpit") && n.ends_with(".service") {
+                if n.starts_with(paths::OS_PREFIX) && n.ends_with(".service") {
                     names.push(format!("etc/systemd/system/{n}"));
                 }
             }
         }
         let anchored = vec![
-            "var/lib/cockpit/backups".to_string(),
-            "var/lib/cockpit/cockpit.db".to_string(),
-            "var/lib/cockpit/cockpit.db-wal".to_string(),
-            "var/lib/cockpit/cockpit.db-shm".to_string(),
-            "var/lib/cockpit/restore".to_string(),
-            "var/lib/cockpit-webmail/webmail.db".to_string(),
-            "var/lib/cockpit-webmail/webmail.db-wal".to_string(),
-            "var/lib/cockpit-webmail/webmail.db-shm".to_string(),
+            "var/lib/neximus/backups".to_string(),
+            "var/lib/neximus/cockpit.db".to_string(),
+            "var/lib/neximus/cockpit.db-wal".to_string(),
+            "var/lib/neximus/cockpit.db-shm".to_string(),
+            "var/lib/neximus/restore".to_string(),
+            "var/lib/neximus-webmail/webmail.db".to_string(),
+            "var/lib/neximus-webmail/webmail.db-wal".to_string(),
+            "var/lib/neximus-webmail/webmail.db-shm".to_string(),
         ];
         let file = cx.dir.join("config.tar.zst");
-        tar_create(&file, &[(PathBuf::from("/"), names), (cx.dir.join(".stage"), vec!["cockpit-extra".into()])], &[".cache"], &anchored, cx.level, cx.threads, &cx.log).await
+        tar_create(&file, &[(PathBuf::from("/"), names), (cx.dir.join(".stage"), vec![fb::CONFIG_EXTRA.into()])], &[".cache"], &anchored, cx.level, cx.threads, &cx.log).await
     }
     .await;
     cx.record("config", "server", "config.tar.zst", true, json!({}), res).await;
@@ -863,7 +857,7 @@ async fn backup_mail(cx: &mut Ctx) {
         };
         cx.record("mail-db", "accounts", "mail-db.sqlite.zst", true, json!({"mail_db": cfg.mail_db}), res).await;
     }
-    let mut names: Vec<String> = ["etc/postfix", "etc/dovecot", "etc/rspamd", "etc/pki/dovecot", "etc/opendkim", "etc/redis"].iter().filter(|p| Path::new("/").join(p).exists()).map(|p| p.to_string()).collect();
+    let mut names: Vec<String> = fb::mail_config_paths(sys::platform()).iter().filter(|p| Path::new("/").join(p).exists()).map(|p| p.to_string()).collect();
     let dkim = std::fs::read_to_string("/etc/rspamd/local.d/dkim_signing.conf").ok().and_then(|c| dkim_dir(&c));
     if let Some(d) = &dkim {
         if Path::new(d).is_dir() {
@@ -1234,6 +1228,7 @@ pub async fn extract(set: &str, file: &str, picked: &[String], to: &ExtractTo, l
                         return Err(format!("{} does not exist any more: restore the whole site instead.", path.display()));
                     }
                     untar(&archive, &path, &mem, Some(&u), &[], log).await?;
+                    crate::fsx::selinux::relabel(&path).await;
                     Ok(json!({"restored": mem.len(), "to": path}))
                 }
                 "stack" => {
@@ -1253,6 +1248,7 @@ pub async fn extract(set: &str, file: &str, picked: &[String], to: &ExtractTo, l
                 "mail-vmail" => {
                     let vmail = PathBuf::from(config::load().vmail_dir);
                     untar(&archive, &vmail, &mem, None, &[], log).await?;
+                    crate::fsx::selinux::relabel(&vmail).await;
                     resync(None, log).await;
                     Ok(json!({"restored": mem.len(), "to": vmail}))
                 }
@@ -1270,6 +1266,7 @@ pub async fn extract(set: &str, file: &str, picked: &[String], to: &ExtractTo, l
                 })
                 .await?;
             untar(&archive, &dst, &mem, sc.user.as_ref(), &[], log).await?;
+            crate::fsx::selinux::relabel(&dst).await;
             Ok(json!({"restored": mem.len(), "to": sc.display(&dst)}))
         }
     }
@@ -1389,6 +1386,7 @@ pub async fn restore(set: &str, file: &str, mode: RestoreMode, new_name: Option<
                         log.line(format!("Current files moved to {}", a.display()));
                     }
                     untar(&archive, &path, &[], Some(&u), &[], log).await?;
+                    crate::fsx::selinux::relabel(&path).await;
                     Ok(json!({"restored": item.name, "to": path, "moved_aside": aside}))
                 }
                 RestoreMode::New => {
@@ -1402,6 +1400,7 @@ pub async fn restore(set: &str, file: &str, mode: RestoreMode, new_name: Option<
                     }
                     crate::tsafe::mkdir_at(&parent, &name, 0o750, u.uid, u.gid)?;
                     untar(&archive, &target, &[], Some(&u), &[], log).await?;
+                    crate::fsx::selinux::relabel(&target).await;
                     Ok(json!({"restored": item.name, "to": target, "owner": owner}))
                 }
             }
@@ -1573,6 +1572,7 @@ pub async fn restore(set: &str, file: &str, mode: RestoreMode, new_name: Option<
                 }
                 // add back what is missing, never overwrite current mail
                 cmd("cp").args(["-a", "--no-clobber"]).arg(format!("{}/.", src.display())).arg(format!("{}/", dst.display())).timeout(6 * 3600).ok().await?;
+                crate::fsx::selinux::relabel(&dst).await;
                 resync(mailbox, log).await;
                 Ok(json!({"restored": item.name, "mailbox": mailbox, "to": dst}))
             }
@@ -1600,6 +1600,7 @@ pub async fn restore(set: &str, file: &str, mode: RestoreMode, new_name: Option<
                 let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m.mode() & 0o7777));
             }
             std::fs::rename(&tmp, &db).map_err(|e| e.to_string())?;
+            crate::fsx::selinux::relabel(&db).await;
             Ok(json!({"restored": item.name, "to": db, "previous": aside}))
         }
         _ => Err("The configuration is not restored in place from the panel: download it, or use scripts/restore-server.sh on a new server.".into()),
@@ -1826,7 +1827,7 @@ pub async fn ssh_key() -> R<Value> {
 
 // ------------------------------------------------------------------ disaster recovery CLI
 
-/// `cockpit-agent backup-fetch --spec FILE --out DIR [--set latest|ID] [--hostname H] [--list]`
+/// `neximus-agent backup-fetch --spec FILE --out DIR [--set latest|ID] [--hostname H] [--list]`
 /// FILE (0600, deleted by the caller): {"dest": Dest, "passphrase": "..."|null}
 pub async fn cli_fetch(args: &[String]) -> i32 {
     let mut spec = None;
@@ -1989,6 +1990,9 @@ mod tests {
         assert_eq!(dkim_dir("enabled = true;\npath = \"/www/server/dkim/$domain/default.private\";\n").as_deref(), Some("/www/server/dkim"));
         assert_eq!(dkim_dir("path = \"/var/lib/rspamd/dkim/$domain.$selector.key\";"), Some("/var/lib/rspamd/dkim".into()));
         assert_eq!(dkim_dir("selector = \"default\";"), None);
+        // the per-domain form mailx.rs writes (no top-level path)
+        assert_eq!(dkim_dir("domain {\n  example.org {\n    selectors [ { path: \"/www/server/dkim/example.org/default.private\"; selector: \"default\" } ]\n  }\n}").as_deref(), Some("/www/server/dkim"));
+        assert_eq!(dkim_dir("            path: \"/www/server/dkim/example.org/default.private\";").as_deref(), Some("/www/server/dkim"));
     }
 
     #[test]
@@ -2069,6 +2073,7 @@ mod tests {
             items: vec![item],
             total_size: 13,
             encrypted: true,
+            platform: None,
         };
         std::fs::write(setdir.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
         let dest = Dest { id: 1, spec: fb::DestSpec::Dir { path: root.join("remote").display().to_string() }, host_key_fp: None };

@@ -1,5 +1,5 @@
 //! Webmail in the panel (docs/WEBMAIL.md "Panel integration"): webmail.<mail domain> hosts (nginx → the
-//! cockpit-webmail service, Let's Encrypt), ManageSieve setup, the Roundcube import. A website that already serves
+//! neximus-webmail service, Let's Encrypt), ManageSieve setup, the Roundcube import. A website that already serves
 //! webmail.<domain> (Roundcube) is disabled, never deleted: the user removes it from Websites after checking.
 use crate::auth::{audit, client_ip, CurrentUser, Feature};
 use crate::error::{AppError, AppResult};

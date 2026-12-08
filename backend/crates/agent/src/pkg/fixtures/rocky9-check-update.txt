@@ -1,0 +1,7 @@
+
+expat.x86_64                         2.5.0-9.el9_9.8                      baseos
+libmodulemd.x86_64                   2.13.0-3.el9_9                       baseos
+python3.x86_64                       3.9.25-17.el9_9                      baseos
+python3-libs.x86_64                  3.9.25-17.el9_9                      baseos
+sqlite-libs.x86_64                   3.34.1-12.el9_9                      baseos
+vim-minimal.x86_64                   2:8.2.2637-44.el9_9                  baseos

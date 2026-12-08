@@ -11,6 +11,7 @@
 //! - the real client IP is taken from X-Forwarded-For only when the request comes from 127.0.0.1 (nginx).
 use crate::paths;
 use crate::render::{site_root, Ctx, MARK};
+use crate::platform::Family;
 use crate::spec::{Engine, SiteKind, SiteSpec};
 use serde::{Deserialize, Serialize};
 
@@ -18,14 +19,30 @@ pub const APACHE_PORT: u16 = 8081;
 pub const OLS_PORT: u16 = 8088;
 pub const OLS_ADMIN_PORT: u16 = 7080;
 
+/// Debian layout (`ApacheLayout` has every family).
 pub const APACHE_PORTS_CONF: &str = "/etc/apache2/ports.conf";
 pub const APACHE_COCKPIT_CONF: &str = "/etc/apache2/conf-available/cockpit.conf";
 pub const APACHE_COCKPIT_CONF_ENABLED: &str = "/etc/apache2/conf-enabled/cockpit.conf";
 pub const APACHE_LOG_DIR: &str = "/var/log/apache2";
 /// Host name of Apache's first (default) virtual host: unknown hosts are refused there, /server-status is local.
 pub const APACHE_DEFAULT_HOST: &str = "cockpit-default.invalid";
-/// Apache modules the panel's sites need.
+/// Apache modules the panel's sites need (Debian: a2enmod names).
 pub const APACHE_MODULES: &[&str] = &["proxy", "proxy_fcgi", "rewrite", "headers", "remoteip", "expires", "deflate", "setenvif", "status", "mpm_event"];
+/// The same modules on RHEL / Arch (module id, file under ServerRoot/modules): loaded by the panel's global file
+/// when the distribution's configuration does not (Arch ships proxy, proxy_fcgi, rewrite, remoteip, expires and
+/// deflate commented out; RHEL loads them all in conf.modules.d). Both run mpm_event by default.
+pub const APACHE_LOAD_MODULES: &[(&str, &str)] = &[
+    ("proxy_module", "mod_proxy.so"),
+    ("proxy_fcgi_module", "mod_proxy_fcgi.so"),
+    ("rewrite_module", "mod_rewrite.so"),
+    ("headers_module", "mod_headers.so"),
+    ("remoteip_module", "mod_remoteip.so"),
+    ("expires_module", "mod_expires.so"),
+    ("filter_module", "mod_filter.so"),
+    ("deflate_module", "mod_deflate.so"),
+    ("setenvif_module", "mod_setenvif.so"),
+    ("status_module", "mod_status.so"),
+];
 
 pub const OLS_ROOT: &str = "/usr/local/lsws";
 pub const OLS_MAIN_CONF: &str = "/usr/local/lsws/conf/httpd_config.conf";
@@ -47,24 +64,180 @@ pub fn backend_port(engine: Engine) -> Option<u16> {
 
 // ---------------------------------------------------------------------------------------------- Apache
 
-pub fn apache_vhost_path(name: &str) -> String {
-    format!("/etc/apache2/sites-available/cockpit-{name}.conf")
+/// Where Apache keeps its files on a family (Debian `apache2`, RHEL `httpd`, Arch `apache`; the unit comes from
+/// `Platform::unit("apache2")`).
+///
+/// - Debian: ports.conf replaced (loopback only), conf-available/cockpit.conf + conf-enabled link,
+///   sites-available/cockpit-<site>.conf + sites-enabled link, 000-default disabled, modules via a2enmod.
+/// - RHEL: `Listen 80` commented out in conf/httpd.conf (and `Listen 443` in conf.d/ssl.conf when mod_ssl is
+///   installed), the panel's conf.d/neximus.conf (modules, Listen 127.0.0.1:8081, default vhost, then
+///   `IncludeOptional /etc/httpd/neximus/sites/*.conf`).
+/// - Arch: the same in /etc/httpd/conf/httpd.conf + conf/conf.d/neximus.conf (httpd.conf gets the conf.d include
+///   when it has none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApacheLayout {
+    pub family: Family,
+    /// the server binary (`-v`)
+    pub bin: &'static str,
+    /// configuration test (Debian: apache2ctl, which reads /etc/apache2/envvars)
+    pub test: &'static [&'static str],
+    /// Apache's own user (added to the web group to read the sites)
+    pub user: &'static str,
+    pub log_dir: &'static str,
+    /// Debian ports.conf, replaced by the panel's
+    pub ports_conf: Option<&'static str>,
+    /// files whose `Listen` lines are commented out (RHEL/Arch: the distribution's main config, mod_ssl's)
+    pub listen_files: &'static [&'static str],
+    /// (file, line) that must include the conf.d folder (Arch's httpd.conf)
+    pub conf_d_include: Option<(&'static str, &'static str)>,
+    /// the panel's global file
+    pub global_conf: &'static str,
+    /// Debian: conf-enabled link → target
+    pub global_link: Option<(&'static str, &'static str)>,
+    /// folder of the site files (cockpit-<site>.conf)
+    pub sites_dir: &'static str,
+    /// Debian: sites-enabled (links)
+    pub sites_enabled: Option<&'static str>,
+    /// Debian's default site, disabled (it would answer every unknown host)
+    pub default_site: Option<&'static str>,
+    /// document root of the panel's default virtual host (must exist)
+    pub default_docroot: &'static str,
 }
 
-pub fn apache_vhost_enabled(name: &str) -> String {
-    format!("/etc/apache2/sites-enabled/cockpit-{name}.conf")
+pub fn apache_layout(family: Family) -> ApacheLayout {
+    match family {
+        Family::Debian => ApacheLayout {
+            family,
+            bin: "/usr/sbin/apache2",
+            test: &["/usr/sbin/apache2ctl", "-t"],
+            user: "www-data",
+            log_dir: APACHE_LOG_DIR,
+            ports_conf: Some(APACHE_PORTS_CONF),
+            listen_files: &[],
+            conf_d_include: None,
+            global_conf: APACHE_COCKPIT_CONF,
+            global_link: Some((APACHE_COCKPIT_CONF_ENABLED, "../conf-available/cockpit.conf")),
+            sites_dir: "/etc/apache2/sites-available",
+            sites_enabled: Some("/etc/apache2/sites-enabled"),
+            default_site: Some("/etc/apache2/sites-enabled/000-default.conf"),
+            default_docroot: "/var/www/html",
+        },
+        Family::Rhel => ApacheLayout {
+            family,
+            bin: "/usr/sbin/httpd",
+            test: &["/usr/sbin/httpd", "-t"],
+            user: "apache",
+            log_dir: "/var/log/httpd",
+            ports_conf: None,
+            listen_files: &["/etc/httpd/conf/httpd.conf", "/etc/httpd/conf.d/ssl.conf"],
+            conf_d_include: None,
+            global_conf: "/etc/httpd/conf.d/neximus.conf",
+            global_link: None,
+            sites_dir: "/etc/httpd/neximus/sites",
+            sites_enabled: None,
+            default_site: None,
+            default_docroot: "/var/www/html",
+        },
+        Family::Arch => ApacheLayout {
+            family,
+            bin: "/usr/bin/httpd",
+            test: &["/usr/bin/httpd", "-t"],
+            user: "http",
+            log_dir: "/var/log/httpd",
+            ports_conf: None,
+            listen_files: &["/etc/httpd/conf/httpd.conf", "/etc/httpd/conf/extra/httpd-ssl.conf"],
+            conf_d_include: Some(("/etc/httpd/conf/httpd.conf", "IncludeOptional conf/conf.d/*.conf")),
+            global_conf: "/etc/httpd/conf/conf.d/neximus.conf",
+            global_link: None,
+            sites_dir: "/etc/httpd/neximus/sites",
+            sites_enabled: None,
+            default_site: None,
+            default_docroot: "/srv/http",
+        },
+    }
 }
 
-pub fn apache_log(name: &str, kind: &str) -> String {
-    format!("{APACHE_LOG_DIR}/cockpit-{name}.{kind}.log")
+impl ApacheLayout {
+    /// This server's layout (generic Debian in unit tests).
+    pub fn host() -> ApacheLayout {
+        apache_layout(crate::platform::host().family)
+    }
+
+    pub fn vhost_path(&self, name: &str) -> String {
+        format!("{}/cockpit-{name}.conf", self.sites_dir)
+    }
+
+    /// Debian: the sites-enabled link of a site (None elsewhere: every file of sites_dir is included).
+    pub fn vhost_enabled(&self, name: &str) -> Option<String> {
+        self.sites_enabled.map(|d| format!("{d}/cockpit-{name}.conf"))
+    }
+
+    pub fn log(&self, name: &str, kind: &str) -> String {
+        format!("{}/cockpit-{name}.{kind}.log", self.log_dir)
+    }
+
+    /// The panel's global files. Debian: ports.conf (replaces Debian's: Apache must never take 80/443 from nginx)
+    /// and conf-available/cockpit.conf. RHEL/Arch: one file with the modules, the loopback Listen, the same global
+    /// settings and default virtual host, then the sites.
+    pub fn base_files(&self) -> Vec<(String, String)> {
+        let body = apache_global_body(self.default_docroot);
+        if let Some(ports) = self.ports_conf {
+            let p = format!("{MARK}\n# Apache only answers nginx, on the loopback.\nListen 127.0.0.1:{APACHE_PORT}\n");
+            return vec![(ports.to_string(), p), (self.global_conf.to_string(), format!("{MARK}\n{body}"))];
+        }
+        let mut s = format!("{MARK}\n# Modules the panel's sites need, when the distribution's configuration does not load them.\n");
+        for (id, file) in APACHE_LOAD_MODULES {
+            s.push_str(&format!("<IfModule !{id}>\n    LoadModule {id} modules/{file}\n</IfModule>\n"));
+        }
+        s.push_str(&format!("\n# Apache only answers nginx, on the loopback (the distribution's Listen lines are commented out).\nListen 127.0.0.1:{APACHE_PORT}\n\n"));
+        s.push_str(&body);
+        s.push_str(&format!("\n# The sites (after the default virtual host)\nIncludeOptional {}/*.conf\n", self.sites_dir));
+        vec![(self.global_conf.to_string(), s)]
+    }
+
+    /// cockpit-<name>.conf of a site.
+    pub fn vhost(&self, site: &SiteSpec) -> String {
+        let base = paths::site_dir(&site.owner, &site.name);
+        let root = site_root(site);
+        let plain: Vec<&String> = site.domains.iter().filter(|d| !d.starts_with("*.")).collect();
+        let server_name = plain.first().map(|d| d.to_string()).unwrap_or_else(|| format!("cockpit-{}.invalid", site.name));
+        let aliases: Vec<&String> = site.domains.iter().filter(|d| **d != server_name).collect();
+        let php = site.kind == SiteKind::Php;
+        let mut s = format!("{MARK}\n<VirtualHost 127.0.0.1:{APACHE_PORT}>\n");
+        s.push_str(&format!("    ServerName {server_name}\n"));
+        if !aliases.is_empty() {
+            s.push_str(&format!("    ServerAlias {}\n", aliases.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(" ")));
+        }
+        s.push_str(&format!("    DocumentRoot {root}\n"));
+        s.push_str(&format!("    DirectoryIndex {}index.html index.htm\n", if php { "index.php " } else { "" }));
+        s.push_str(&format!("    ErrorLog {}\n", self.log(&site.name, "error")));
+        s.push_str(&format!("    CustomLog {} combined\n", self.log(&site.name, "access")));
+        s.push_str(&format!(
+            "    <Directory {base}>\n        Options -Indexes -ExecCGI +SymLinksIfOwnerMatch\n        AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,SymLinksIfOwnerMatch,MultiViews\n        Require all granted\n    </Directory>\n"
+        ));
+        s.push_str("    <FilesMatch \"^\\.(ht|user\\.ini|env|git)\">\n        Require all denied\n    </FilesMatch>\n");
+        if self.family != Family::Debian {
+            // Remi / AppStream PHP-FPM packages drop conf.d/php*.conf, which hands every .php/.phar of every virtual
+            // host to their shared www pool (running as the web user, able to read all tenants): never here.
+            s.push_str("    <FilesMatch \"\\.(php[0-9]?|phtml|phar)$\">\n        SetHandler None\n    </FilesMatch>\n");
+        }
+        if php {
+            let sock = paths::php_socket(&site.name);
+            let timeout = site.php.max_execution_time.max(30) + 30;
+            s.push_str(&format!(
+                "    <FilesMatch \"\\.php$\">\n        <If \"-f %{{REQUEST_FILENAME}}\">\n            SetHandler \"proxy:unix:{sock}|fcgi://cockpit-{n}\"\n        </If>\n    </FilesMatch>\n    <Proxy \"fcgi://cockpit-{n}\">\n        ProxySet timeout={timeout}\n    </Proxy>\n",
+                n = site.name
+            ));
+        }
+        s.push_str("</VirtualHost>\n");
+        s
+    }
 }
 
-/// ports.conf (replaces Debian's: Apache must never take 80/443 from nginx) and the panel's global Apache config.
-pub fn apache_base_files() -> Vec<(String, String)> {
-    let ports = format!("{MARK}\n# Apache only answers nginx, on the loopback.\nListen 127.0.0.1:{APACHE_PORT}\n");
-    let conf = format!(
-        "{MARK}\n\
-ServerTokens Prod\n\
+/// Global settings + the default virtual host (identical on every family but the document root).
+fn apache_global_body(docroot: &str) -> String {
+    format!(
+        "ServerTokens Prod\n\
 ServerSignature Off\n\
 TraceEnable Off\n\
 # real client IPs: nginx sends them; only trusted from the loopback\n\
@@ -76,7 +249,7 @@ SetEnvIf X-Forwarded-Proto \"^https$\" HTTPS=on\n\
 # First virtual host = default: unknown host names are refused; server status for the panel (local only)\n\
 <VirtualHost 127.0.0.1:{APACHE_PORT}>\n\
     ServerName {APACHE_DEFAULT_HOST}\n\
-    DocumentRoot /var/www/html\n\
+    DocumentRoot {docroot}\n\
     <Location />\n\
         Require all denied\n\
     </Location>\n\
@@ -85,41 +258,65 @@ SetEnvIf X-Forwarded-Proto \"^https$\" HTTPS=on\n\
         Require local\n\
     </Location>\n\
 </VirtualHost>\n"
-    );
-    vec![(APACHE_PORTS_CONF.to_string(), ports), (APACHE_COCKPIT_CONF.to_string(), conf)]
+    )
 }
 
-/// /etc/apache2/sites-available/cockpit-<name>.conf
-pub fn apache_vhost(site: &SiteSpec) -> String {
-    let base = paths::site_dir(&site.owner, &site.name);
-    let root = site_root(site);
-    let plain: Vec<&String> = site.domains.iter().filter(|d| !d.starts_with("*.")).collect();
-    let server_name = plain.first().map(|d| d.to_string()).unwrap_or_else(|| format!("cockpit-{}.invalid", site.name));
-    let aliases: Vec<&String> = site.domains.iter().filter(|d| **d != server_name).collect();
-    let php = site.kind == SiteKind::Php;
-    let mut s = format!("{MARK}\n<VirtualHost 127.0.0.1:{APACHE_PORT}>\n");
-    s.push_str(&format!("    ServerName {server_name}\n"));
-    if !aliases.is_empty() {
-        s.push_str(&format!("    ServerAlias {}\n", aliases.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(" ")));
+/// Comment out every active `Listen` line (RHEL/Arch main config: `Listen 80` would take nginx's port). Idempotent.
+pub fn apache_disable_listen(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if is_listen(line) {
+            out.push(format!("# {}    (off: Neximus Cockpit, Apache only answers nginx on 127.0.0.1:{APACHE_PORT})", line.trim()));
+        } else {
+            out.push(line.to_string());
+        }
     }
-    s.push_str(&format!("    DocumentRoot {root}\n"));
-    s.push_str(&format!("    DirectoryIndex {}index.html index.htm\n", if php { "index.php " } else { "" }));
-    s.push_str(&format!("    ErrorLog {}\n", apache_log(&site.name, "error")));
-    s.push_str(&format!("    CustomLog {} combined\n", apache_log(&site.name, "access")));
-    s.push_str(&format!(
-        "    <Directory {base}>\n        Options -Indexes -ExecCGI +SymLinksIfOwnerMatch\n        AllowOverride AuthConfig FileInfo Indexes Limit Options=Indexes,SymLinksIfOwnerMatch,MultiViews\n        Require all granted\n    </Directory>\n"
-    ));
-    s.push_str("    <FilesMatch \"^\\.(ht|user\\.ini|env|git)\">\n        Require all denied\n    </FilesMatch>\n");
-    if php {
-        let sock = paths::php_socket(&site.name);
-        let timeout = site.php.max_execution_time.max(30) + 30;
-        s.push_str(&format!(
-            "    <FilesMatch \"\\.php$\">\n        <If \"-f %{{REQUEST_FILENAME}}\">\n            SetHandler \"proxy:unix:{sock}|fcgi://cockpit-{n}\"\n        </If>\n    </FilesMatch>\n    <Proxy \"fcgi://cockpit-{n}\">\n        ProxySet timeout={timeout}\n    </Proxy>\n",
-            n = site.name
-        ));
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
     }
-    s.push_str("</VirtualHost>\n");
     s
+}
+
+fn is_listen(line: &str) -> bool {
+    let t = line.trim_start();
+    t.len() > 6 && t[..6].eq_ignore_ascii_case("listen") && t[6..].starts_with(|c: char| c.is_whitespace())
+}
+
+/// Addresses of the active `Listen` lines of a config file.
+pub fn apache_listens(text: &str) -> Vec<String> {
+    text.lines().filter(|l| is_listen(l)).filter_map(|l| l.split_whitespace().nth(1).map(String::from)).collect()
+}
+
+/// `text` with `line` appended when no line is that line already (Arch: httpd.conf must include conf/conf.d).
+pub fn apache_ensure_line(text: &str, line: &str) -> String {
+    if text.lines().any(|l| l.trim() == line) {
+        return text.to_string();
+    }
+    let mut s = text.to_string();
+    if !s.is_empty() && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s.push_str(&format!("\n# Neximus Cockpit (Apache behind nginx)\n{line}\n"));
+    s
+}
+
+pub fn apache_vhost_path(name: &str) -> String {
+    ApacheLayout::host().vhost_path(name)
+}
+
+pub fn apache_log(name: &str, kind: &str) -> String {
+    ApacheLayout::host().log(name, kind)
+}
+
+/// This server's global Apache files (see `ApacheLayout::base_files`).
+pub fn apache_base_files() -> Vec<(String, String)> {
+    ApacheLayout::host().base_files()
+}
+
+/// A site's Apache virtual host on this server.
+pub fn apache_vhost(site: &SiteSpec) -> String {
+    ApacheLayout::host().vhost(site)
 }
 
 // ---------------------------------------------------------------------------------------------- OpenLiteSpeed
@@ -168,8 +365,13 @@ fn ols_quote(v: &str) -> String {
     }
 }
 
-/// /usr/local/lsws/conf/vhosts/cockpit-<name>/vhconf.conf
+/// /usr/local/lsws/conf/vhosts/cockpit-<name>/vhconf.conf on this server.
 pub fn ols_vhconf(site: &SiteSpec) -> String {
+    ols_vhconf_for(crate::platform::host().family, site)
+}
+
+/// The vhconf of a site on a family (only the LSPHP PEAR folder in open_basedir differs).
+pub fn ols_vhconf_for(family: Family, site: &SiteSpec) -> String {
     let base = paths::site_dir(&site.owner, &site.name);
     let home = paths::tenant_home(&site.owner);
     let root = site_root(site);
@@ -213,7 +415,8 @@ pub fn ols_vhconf(site: &SiteSpec) -> String {
             format!("php_admin_value max_input_vars {}", p.max_input_vars),
         ];
         if p.open_basedir {
-            ini.push(format!("php_admin_value open_basedir {base}/:{home}/tmp/:/tmp/:/usr/share/php/:/dev/urandom"));
+            let pear = lsphp_layout(family, v).pear;
+            ini.push(format!("php_admin_value open_basedir {base}/:{home}/tmp/:/tmp/:{pear}/:/dev/urandom"));
         }
         if let Some(tz) = &p.timezone {
             ini.push(format!("php_admin_value date.timezone {tz}"));
@@ -350,6 +553,98 @@ pub fn ols_listen_addresses(text: &str) -> Vec<String> {
 
 pub fn is_loopback_address(addr: &str) -> bool {
     addr.starts_with("127.0.0.1:") || addr.starts_with("[::1]:") || addr.starts_with("uds://")
+}
+
+// ---------------------------------------------------------------------------------------------- LSPHP layout
+
+/// Where an LSPHP build keeps its configuration. The binaries are /usr/local/lsws/lsphp<XY>/bin/{lsphp,php} on every
+/// family (`php::lsphp_bin`/`lsphp_cli`); the configuration differs:
+/// - Debian (LiteSpeed apt repo): etc/php/<v>/litespeed/php.ini, modules in etc/php/<v>/mods-available;
+/// - RHEL (LiteSpeed RPM repo, verified on EL9 with lsphp83): etc/php.ini, modules in etc/php.d (NN-name.ini).
+///
+/// Arch has no LSPHP (`Feature::Lsphp`); it keeps the Debian paths so nothing panics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsphpLayout {
+    pub ini: String,
+    pub mods_dir: String,
+    /// the panel's drop-in (99-cockpit.ini, loaded last)
+    pub dropin: String,
+    /// PEAR folder allowed under open_basedir (no trailing slash)
+    pub pear: String,
+}
+
+pub fn lsphp_layout(family: Family, version: &str) -> LsphpLayout {
+    match family {
+        Family::Rhel => {
+            let dir = crate::php::lsphp_dir(version);
+            let mods = format!("{dir}/etc/php.d");
+            LsphpLayout { ini: format!("{dir}/etc/php.ini"), dropin: format!("{mods}/{}", crate::php::DROPIN), mods_dir: mods, pear: format!("{dir}/share/pear") }
+        }
+        // Debian: /usr/share/php as before the port (render::pear_dir)
+        Family::Debian | Family::Arch => LsphpLayout {
+            ini: crate::php::lsphp_ini(version),
+            mods_dir: crate::php::lsphp_mods_dir(version),
+            dropin: crate::php::lsphp_dropin(version),
+            pear: crate::render::pear_dir(&crate::platform::host_php(), Some(version)),
+        },
+    }
+}
+
+/// PECL extensions: `lsphp<XY>-pecl-<ext>` in the RPM repository (Debian: `lsphp<XY>-<ext>`).
+const LSPHP_RPM_PECL: &[&str] = &[
+    "redis", "imagick", "memcached", "apcu", "igbinary", "msgpack", "mailparse", "mongodb", "yaml", "ssh2", "uuid", "amqp", "ds", "http", "raphf", "grpc", "protobuf", "xdebug", "swoole", "maxminddb",
+];
+
+/// Package of an LSPHP extension on a family (`php::lsphp_package` is the Debian name). RHEL: PECL ones are
+/// `lsphp83-pecl-redis`, MySQL is `lsphp83-mysqlnd`; curl, sqlite3, xsl, bz2 are built into lsphp83/-common
+/// (their names below are simply not in the repository, so they show as unavailable).
+pub fn lsphp_ext_package(family: Family, version: &str, ext: &str) -> String {
+    let t = crate::php::lsphp_tag(version);
+    match family {
+        Family::Rhel if LSPHP_RPM_PECL.contains(&ext) => format!("lsphp{t}-pecl-{ext}"),
+        Family::Rhel if ext == "mysql" => format!("lsphp{t}-mysqlnd"),
+        _ => format!("lsphp{t}-{ext}"),
+    }
+}
+
+/// Packages tried when installing an LSPHP version (base set first; the agent keeps the ones the repository has).
+/// Debian: exactly the list of agent/src/engines.rs before the port.
+pub fn lsphp_install_candidates(family: Family, version: &str) -> Vec<String> {
+    let t = crate::php::lsphp_tag(version);
+    match family {
+        Family::Rhel => {
+            let mut v: Vec<String> = ["", "-common", "-mysqlnd", "-intl", "-opcache", "-mbstring", "-xml", "-gd", "-zip", "-pdo", "-bcmath", "-soap", "-process", "-sodium", "-imap", "-pgsql"].iter().map(|s| format!("lsphp{t}{s}")).collect();
+            v.extend(["redis", "imagick", "memcached", "igbinary"].iter().map(|e| lsphp_ext_package(family, version, e)));
+            v
+        }
+        Family::Debian | Family::Arch => {
+            let mut v = ["", "-common", "-mysql", "-curl", "-intl", "-opcache"].iter().map(|s| format!("lsphp{t}{s}")).collect::<Vec<_>>();
+            v.extend(["imap", "redis", "imagick", "memcached", "igbinary", "sqlite3", "pgsql"].iter().map(|e| format!("lsphp{t}-{e}")));
+            v
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- LiteSpeed RPM repo
+
+/// /etc/yum.repos.d/litespeed.repo as LiteSpeed's own setup script (repo.litespeed.sh) writes it, over HTTPS: the
+/// stable and update repositories of EL<major>, signed. EL10 has its own key (RPM-GPG-KEY-litespeed2025).
+pub const LITESPEED_REPO_FILE: &str = "/etc/yum.repos.d/litespeed.repo";
+pub const LITESPEED_GPG_FILE: &str = "/etc/pki/rpm-gpg/RPM-GPG-KEY-litespeed";
+
+pub fn litespeed_gpg_url(major: u32) -> &'static str {
+    if major > 9 {
+        "https://rpms.litespeedtech.com/centos/RPM-GPG-KEY-litespeed2025"
+    } else {
+        "https://rpms.litespeedtech.com/centos/RPM-GPG-KEY-litespeed"
+    }
+}
+
+pub fn litespeed_repo_file(major: u32) -> String {
+    let key = format!("file://{LITESPEED_GPG_FILE}");
+    format!(
+        "{MARK}\n[litespeed]\nname=LiteSpeed Tech Repository for EL {major} - x86_64\nbaseurl=https://rpms.litespeedtech.com/centos/{major}/x86_64/\nenabled=1\ngpgcheck=1\ngpgkey={key}\n\n[litespeed-update]\nname=LiteSpeed Tech Update Repository for EL {major} - x86_64\nbaseurl=https://rpms.litespeedtech.com/centos/{major}/update/x86_64/\nenabled=1\ngpgcheck=1\ngpgkey={key}\n"
+    )
 }
 
 // ---------------------------------------------------------------------------------------------- status
@@ -568,6 +863,136 @@ mod tests {
         assert!(a.check().is_err());
     }
 
+    #[test]
+    fn apache_layouts() {
+        // Debian: the paths and files of before the port
+        let d = apache_layout(Family::Debian);
+        assert_eq!(d, ApacheLayout::host());
+        assert_eq!(d.vhost_path("blog"), "/etc/apache2/sites-available/cockpit-blog.conf");
+        assert_eq!(d.vhost_enabled("blog").as_deref(), Some("/etc/apache2/sites-enabled/cockpit-blog.conf"));
+        assert_eq!(d.log("blog", "error"), "/var/log/apache2/cockpit-blog.error.log");
+        assert_eq!(d.test, ["/usr/sbin/apache2ctl", "-t"]);
+        assert_eq!(d.user, "www-data");
+        let db = d.base_files();
+        assert_eq!(db.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), [APACHE_PORTS_CONF, APACHE_COCKPIT_CONF]);
+        assert!(!db[1].1.contains("LoadModule") && !db[1].1.contains("IncludeOptional"));
+        assert!(db[1].1.contains("DocumentRoot /var/www/html"));
+        let s = site(Engine::Apache);
+        assert!(!d.vhost(&s).contains("SetHandler None"));
+
+        // RHEL: httpd layout
+        let r = apache_layout(Family::Rhel);
+        assert_eq!(r.vhost_path("blog"), "/etc/httpd/neximus/sites/cockpit-blog.conf");
+        assert_eq!(r.vhost_enabled("blog"), None);
+        assert_eq!(r.log("blog", "access"), "/var/log/httpd/cockpit-blog.access.log");
+        assert_eq!(r.test, ["/usr/sbin/httpd", "-t"]);
+        assert_eq!(r.bin, "/usr/sbin/httpd");
+        assert_eq!(r.user, "apache");
+        assert!(r.listen_files.contains(&"/etc/httpd/conf/httpd.conf"));
+        assert!(r.conf_d_include.is_none() && r.ports_conf.is_none() && r.global_link.is_none() && r.default_site.is_none());
+        let rb = r.base_files();
+        assert_eq!(rb.len(), 1);
+        assert_eq!(rb[0].0, "/etc/httpd/conf.d/neximus.conf");
+        let g = &rb[0].1;
+        assert!(g.contains("<IfModule !proxy_fcgi_module>\n    LoadModule proxy_fcgi_module modules/mod_proxy_fcgi.so\n</IfModule>"));
+        assert!(g.contains("LoadModule remoteip_module modules/mod_remoteip.so"));
+        assert!(g.contains("Listen 127.0.0.1:8081"));
+        assert_eq!(apache_listens(g), ["127.0.0.1:8081"]);
+        assert!(g.contains("RemoteIPInternalProxy 127.0.0.1 ::1"));
+        // the default virtual host comes before the sites
+        let def = g.find("ServerName cockpit-default.invalid").unwrap();
+        let inc = g.find("IncludeOptional /etc/httpd/neximus/sites/*.conf").unwrap();
+        assert!(def < inc);
+        // modules are loaded before RemoteIP directives use them
+        assert!(g.find("remoteip_module").unwrap() < g.find("RemoteIPHeader").unwrap());
+        let v = r.vhost(&s);
+        assert!(v.contains("ErrorLog /var/log/httpd/cockpit-blog.error.log"));
+        assert!(v.contains("proxy:unix:/run/php/cockpit-blog.sock|fcgi://cockpit-blog"));
+        // the distribution's shared PHP handler is switched off before the site's own
+        let none = v.find("SetHandler None").unwrap();
+        assert!(none < v.find("proxy:unix:").unwrap());
+        let mut st = s.clone();
+        st.kind = SiteKind::Static;
+        let sv = r.vhost(&st);
+        assert!(sv.contains("SetHandler None") && !sv.contains("proxy:unix"));
+        // same body as Debian apart from the RHEL additions
+        assert_eq!(d.vhost(&s).replace("/var/log/apache2/", "/var/log/httpd/"), v.replace("    <FilesMatch \"\\.(php[0-9]?|phtml|phar)$\">\n        SetHandler None\n    </FilesMatch>\n", ""));
+
+        // Arch: apache package, conf/conf.d, user http
+        let a = apache_layout(Family::Arch);
+        assert_eq!(a.bin, "/usr/bin/httpd");
+        assert_eq!(a.test, ["/usr/bin/httpd", "-t"]);
+        assert_eq!(a.user, "http");
+        assert_eq!(a.vhost_path("blog"), "/etc/httpd/neximus/sites/cockpit-blog.conf");
+        assert_eq!(a.conf_d_include, Some(("/etc/httpd/conf/httpd.conf", "IncludeOptional conf/conf.d/*.conf")));
+        let ab = a.base_files();
+        assert_eq!(ab[0].0, "/etc/httpd/conf/conf.d/neximus.conf");
+        assert!(ab[0].1.contains("DocumentRoot /srv/http"));
+        assert!(a.vhost(&s).contains("SetHandler None"));
+    }
+
+    #[test]
+    fn apache_listen_edits() {
+        let conf = "ServerRoot \"/etc/httpd\"\n#Listen 12.34.56.78:80\nListen 80\n  listen 443 https\nListenBacklog 511\nInclude conf.modules.d/*.conf\n";
+        let off = apache_disable_listen(conf);
+        assert!(apache_listens(&off).is_empty(), "{off}");
+        assert!(off.contains("# Listen 80    (off: Neximus Cockpit"));
+        assert!(off.contains("ListenBacklog 511"));
+        assert!(off.contains("#Listen 12.34.56.78:80\n"));
+        assert!(off.ends_with('\n'));
+        assert_eq!(apache_disable_listen(&off), off);
+        assert_eq!(apache_listens(conf), ["80", "443"]);
+        let inc = "IncludeOptional conf/conf.d/*.conf";
+        let with = apache_ensure_line("Listen 80\n", inc);
+        assert!(with.ends_with(&format!("{inc}\n")));
+        assert_eq!(apache_ensure_line(&with, inc), with);
+        assert_eq!(apache_ensure_line("x\n    IncludeOptional conf/conf.d/*.conf\n", inc), "x\n    IncludeOptional conf/conf.d/*.conf\n");
+    }
+
+    #[test]
+    fn lsphp_layouts() {
+        let d = lsphp_layout(Family::Debian, "8.3");
+        assert_eq!(d.ini, "/usr/local/lsws/lsphp83/etc/php/8.3/litespeed/php.ini");
+        assert_eq!(d.mods_dir, "/usr/local/lsws/lsphp83/etc/php/8.3/mods-available");
+        assert_eq!(d.dropin, "/usr/local/lsws/lsphp83/etc/php/8.3/mods-available/99-cockpit.ini");
+        assert_eq!(d.pear, "/usr/share/php");
+        let r = lsphp_layout(Family::Rhel, "8.3");
+        assert_eq!(r.ini, "/usr/local/lsws/lsphp83/etc/php.ini");
+        assert_eq!(r.mods_dir, "/usr/local/lsws/lsphp83/etc/php.d");
+        assert_eq!(r.dropin, "/usr/local/lsws/lsphp83/etc/php.d/99-cockpit.ini");
+        assert_eq!(r.pear, "/usr/local/lsws/lsphp83/share/pear");
+        assert_eq!(lsphp_ext_package(Family::Debian, "8.3", "redis"), "lsphp83-redis");
+        assert_eq!(lsphp_ext_package(Family::Rhel, "8.3", "redis"), "lsphp83-pecl-redis");
+        assert_eq!(lsphp_ext_package(Family::Rhel, "8.4", "mysql"), "lsphp84-mysqlnd");
+        assert_eq!(lsphp_ext_package(Family::Rhel, "8.3", "intl"), "lsphp83-intl");
+        // Debian: the list of before the port
+        assert_eq!(
+            lsphp_install_candidates(Family::Debian, "8.3"),
+            ["lsphp83", "lsphp83-common", "lsphp83-mysql", "lsphp83-curl", "lsphp83-intl", "lsphp83-opcache", "lsphp83-imap", "lsphp83-redis", "lsphp83-imagick", "lsphp83-memcached", "lsphp83-igbinary", "lsphp83-sqlite3", "lsphp83-pgsql"]
+        );
+        let rc = lsphp_install_candidates(Family::Rhel, "8.3");
+        assert_eq!(rc[0], "lsphp83");
+        assert!(rc.contains(&"lsphp83-mysqlnd".to_string()) && rc.contains(&"lsphp83-pecl-redis".to_string()));
+        assert!(!rc.iter().any(|p| p == "lsphp83-curl" || p == "lsphp83-mysql"));
+        // OLS vhconf: only the PEAR folder differs
+        let s = site(Engine::Ols);
+        assert!(ols_vhconf_for(Family::Debian, &s).contains(":/tmp/:/usr/share/php/:/dev/urandom"));
+        assert_eq!(ols_vhconf(&s), ols_vhconf_for(Family::Debian, &s));
+        assert!(ols_vhconf_for(Family::Rhel, &s).contains(":/tmp/:/usr/local/lsws/lsphp83/share/pear/:/dev/urandom"));
+    }
+
+    #[test]
+    fn litespeed_repo() {
+        let r = litespeed_repo_file(9);
+        assert!(r.contains("baseurl=https://rpms.litespeedtech.com/centos/9/x86_64/"));
+        assert!(r.contains("baseurl=https://rpms.litespeedtech.com/centos/9/update/x86_64/"));
+        assert_eq!(r.matches("gpgcheck=1").count(), 2);
+        assert!(r.contains("gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-litespeed\n"));
+        assert!(litespeed_repo_file(8).contains("/centos/8/x86_64/"));
+        assert!(litespeed_gpg_url(10).ends_with("RPM-GPG-KEY-litespeed2025"));
+        assert!(litespeed_gpg_url(9).ends_with("RPM-GPG-KEY-litespeed"));
+    }
+
     const STOCK: &str = "serverName\nuser                      nobody\ngroup                     nogroup\npriority                  0\n\naccessControl{\n  allow                   ALL\n}\n\nextprocessor lsphp {\n  type                    lsapi\n  address                 uds://tmp/lshttpd/lsphp.sock\n}\n\nmodule cache {\n  ls_enabled              1\n  checkPrivateCache       1\n}\n\nlistener Default{\n  address                 *:8088\n  secure                  0\n  map                     Example *\n}\n\nvhTemplate centralConfigLog {\n  templateFile            conf/templates/ccl.conf\n  listeners               Default\n}\n\nvirtualhost Example {\n  vhRoot                  Example/\n  configFile              conf/vhosts/Example/vhconf.conf\n}\n";
 
     #[test]
@@ -644,7 +1069,7 @@ mod tests {
 }
 
 /// Writes Apache and OpenLiteSpeed samples for config tests in containers
-/// (`COCKPIT_RENDER_DIR=/tmp/x cargo test -p cockpit-proto dump_engine_samples -- --ignored`).
+/// (`COCKPIT_RENDER_DIR=/tmp/x [COCKPIT_FAMILY=rhel|arch] cargo test -p cockpit-proto dump_engine_samples -- --ignored`).
 #[cfg(test)]
 mod dump {
     use super::*;
@@ -654,6 +1079,12 @@ mod dump {
     #[ignore]
     fn dump_engine_samples() {
         let dir = std::env::var("COCKPIT_RENDER_DIR").expect("COCKPIT_RENDER_DIR");
+        let fam = match std::env::var("COCKPIT_FAMILY").as_deref() {
+            Ok("rhel") => Family::Rhel,
+            Ok("arch") => Family::Arch,
+            _ => Family::Debian,
+        };
+        let l = apache_layout(fam);
         let w = |rel: &str, text: &str| {
             let p = std::path::Path::new(&dir).join(rel.trim_start_matches('/'));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -679,21 +1110,26 @@ mod dump {
             hardening: Default::default(),
             app: None,
         };
-        for (p, t) in apache_base_files() {
+        for (p, t) in l.base_files() {
             w(&p, &t);
         }
         let a1 = mk("blog", SiteKind::Php, Engine::Apache, vec!["blog.example.com", "www.blog.example.com"]);
         let a2 = mk("static1", SiteKind::Static, Engine::Apache, vec!["*.wild.example.com"]);
         for s in [&a1, &a2] {
             s.check().unwrap();
-            w(&apache_vhost_path(&s.name), &apache_vhost(s));
+            w(&l.vhost_path(&s.name), &l.vhost(s));
         }
         let o1 = mk("shop", SiteKind::Php, Engine::Ols, vec!["shop.example.com"]);
         let o2 = mk("docs", SiteKind::Static, Engine::Ols, vec!["docs.example.com", "www.docs.example.com"]);
-        let ctx = Ctx { web_user: "www-data".into(), ..Ctx::default() };
+        let web_user = match fam {
+            Family::Debian => "www-data",
+            Family::Rhel => "nginx",
+            Family::Arch => "http",
+        };
+        let ctx = Ctx { web_user: web_user.into(), ..Ctx::default() };
         for s in [&o1, &o2] {
             s.check().unwrap();
-            w(&ols_vhconf_path(&s.name), &ols_vhconf(s));
+            w(&ols_vhconf_path(&s.name), &ols_vhconf_for(fam, s));
         }
         w("/ols/cockpit-block.conf", &ols_main_block(&[OlsSite::of(&o1), OlsSite::of(&o2)], &ctx));
         // with a real stock configuration (COCKPIT_OLS_STOCK = dir with httpd_config.conf and admin_config.conf)
@@ -706,9 +1142,13 @@ mod dump {
             let admin = std::fs::read_to_string(st.join("admin_config.conf")).unwrap();
             w(OLS_ADMIN_CONF, &ols_admin_localhost(&admin));
         }
+        if fam == Family::Rhel {
+            let major = std::env::var("COCKPIT_EL").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+            w(LITESPEED_REPO_FILE, &litespeed_repo_file(major));
+        }
         // nginx fronts of both engines
         for s in [&a1, &o1] {
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", s.name), &crate::render::site_config(s, &crate::render::Ctx::default()));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", s.name), &crate::render::site_config(s, &crate::render::Ctx::default()));
             for (p, t) in crate::protect::sample_files(&s.name, &s.waf.protection) {
                 w(&p, &t);
             }

@@ -83,6 +83,10 @@ pub fn open(user: &str, cols: u16, rows: u16, allow_root: bool) -> R<(Value, Own
             if u.uid != 0 && (libc::setgroups(groups.len(), groups.as_ptr()) != 0 || libc::setgid(u.gid) != 0 || libc::setuid(u.uid) != 0) {
                 libc::_exit(126);
             }
+            // security review X2: a tenant's shell never gains privileges (setuid binaries, file capabilities)
+            if u.uid != 0 && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                libc::_exit(126);
+            }
             if libc::chdir(home_c.as_ptr()) != 0 {
                 libc::chdir(root_c.as_ptr());
             }

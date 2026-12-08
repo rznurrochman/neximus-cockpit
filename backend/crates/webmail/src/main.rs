@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "cockpit-webmail", version, about = "Cockpit Webmail service")]
+#[command(name = "neximus-webmail", version, about = "Neximus Cockpit Webmail service")]
 struct Cli {
     /// Service configuration (TOML).
     #[arg(long = "conf", env = "COCKPIT_WEBMAIL_CONFIG", default_value = config::DEFAULT_PATH, global = true)]
@@ -99,7 +99,7 @@ fn chown_state(dir: &Path) {
     if unsafe { libc::geteuid() } != 0 {
         return;
     }
-    let name = std::ffi::CString::new("cockpit-webmail").expect("name");
+    let name = std::ffi::CString::new(config::SERVICE_USER).expect("name");
     let pw = unsafe { libc::getpwnam(name.as_ptr()) };
     if pw.is_null() {
         return;
@@ -121,7 +121,7 @@ async fn serve(cfg: config::Config) -> anyhow::Result<()> {
     state.clone().spawn_housekeeping();
     let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&listen).await?;
-    tracing::info!("cockpit-webmail {} listening on {listen}", env!("CARGO_PKG_VERSION"));
+    tracing::info!("neximus-webmail {} listening on {listen}", env!("CARGO_PKG_VERSION"));
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");

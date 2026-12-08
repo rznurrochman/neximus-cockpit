@@ -59,6 +59,10 @@
 			error = errorText(e);
 			return;
 		}
+		// a link made on another server (another distribution) may name system sources this one does not have
+		const known = new Set(sources.map((s) => s.id));
+		const kept = f.sources.filter((id) => known.has(id) || !(id.startsWith('journal:') || id.startsWith('file:')));
+		if (kept.length !== f.sources.length) f.sources = kept;
 		if (!f.sources.length) {
 			// something useful on the first visit
 			const avail = sources.filter((s) => s.available);

@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
 done
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' backend/Cargo.toml | head -n1)
 TAG="v$VERSION"
-TARBALL="dist/cockpit-$VERSION-x86_64.tar.gz"
+TARBALL="dist/neximus-$VERSION-x86_64.tar.gz"
 command -v gh >/dev/null || { echo "gh CLI is needed"; exit 1; }
 [ -f "$TARBALL" ] && [ -f dist/get.sh ] && [ -f dist/SHA256SUMS ] || { echo "run scripts/build-release.sh first"; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "commit your changes first (the release must match a commit)"; exit 1; }
@@ -30,7 +30,7 @@ gh release view "$TAG" >/dev/null 2>&1 && { echo "release $TAG already exists: b
 # safety net for a public repo: no file in the tarball may be one git ignores
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 tar -xzf "$TARBALL" -C "$tmp"
-(cd "$tmp/cockpit-$VERSION-x86_64" && find scripts packaging docs -type f) | while read -r f; do
+(cd "$tmp/neximus-$VERSION-x86_64" && find scripts packaging docs -type f) | while read -r f; do
     git ls-files --error-unmatch "$f" >/dev/null 2>&1 || { echo "not tracked by git, refusing to publish: $f"; exit 1; }
 done
 

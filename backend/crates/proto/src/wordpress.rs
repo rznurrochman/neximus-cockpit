@@ -699,7 +699,7 @@ $table_prefix = 'wp_x1_';
         let all = SiteHardening { noindex: true, block_xmlrpc: true, deny_uploads_php: true, deny_sensitive: true };
         for (i, (preset, engine)) in [(Preset::None, Engine::Nginx), (Preset::Wordpress, Engine::Nginx), (Preset::None, Engine::Apache), (Preset::Wordpress, Engine::Ols)].iter().enumerate() {
             let s = spec(&format!("hard{i}"), *preset, *engine, all);
-            let p = std::path::Path::new(&dir).join(format!("etc/nginx/cockpit/sites/{}.conf", s.name));
+            let p = std::path::Path::new(&dir).join(format!("etc/nginx/neximus/sites/{}.conf", s.name));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, crate::render::site_config(&s, &ctx)).unwrap();
         }

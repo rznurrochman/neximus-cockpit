@@ -3,7 +3,7 @@
 //! `f:<file index>:<inode>:<offset>` for files (index 0 = the live file, 1 = `.1`, 2.. = `.N.gz`).
 use crate::cmd::cmd;
 use crate::sys::R;
-use cockpit_proto::logs::{self, Filter, LogEntry, LogSrc, Matcher, SiteLog};
+use cockpit_proto::logs::{self, Filter, JournalSel, LogEntry, LogSrc, Matcher, SiteLog};
 use cockpit_proto::spec::Engine;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -52,25 +52,62 @@ pub async fn sources() -> R<Value> {
     units.extend(out.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_string));
     let mut journal = BTreeMap::new();
     for name in logs::journal_names() {
-        let u = logs::journal_units(&name).unwrap_or_default();
+        let u = logs::journal_sel(&name).map(|s| s.units()).unwrap_or_default();
         let ok = u.is_empty() || u.iter().any(|p| unit_matches(p, &units));
         journal.insert(name, ok);
     }
     let mut files = BTreeMap::new();
-    for (id, path, _) in logs::FILES {
-        files.insert(id.to_string(), std::fs::metadata(path).ok().map(|m| m.len()));
+    for (id, _, _) in logs::files() {
+        files.insert(id.to_string(), logs::file_source(id).and_then(|s| file_size(&s)));
     }
     Ok(json!({ "journal": journal, "files": files }))
 }
 
+/// Size of a file source (None: not readable here). One read from the journal (no file on this family, or rsyslog
+/// not installed) counts as available with size 0.
+fn file_size(s: &logs::FileSource) -> Option<u64> {
+    match s.path.and_then(|p| std::fs::metadata(p).ok()) {
+        Some(m) => Some(m.len()),
+        None => s.journal.as_ref().map(|_| 0),
+    }
+}
+
+/// Where a file source is read from: its file, or the journal when the file is missing and the family has a journal
+/// twin for it. A position keeps the backend it was made by (`c:`/`t:` = journal, `f:` = file).
+fn file_backend(id: &str, pos: Option<&str>) -> Option<JournalSel> {
+    let s = logs::file_source(id)?;
+    let j = s.journal?;
+    let by_pos = pos.map(|p| p.starts_with("c:") || p.starts_with("t:"));
+    match by_pos {
+        Some(true) => Some(j),
+        Some(false) => None,
+        None => (!s.path.is_some_and(|p| Path::new(p).is_file())).then_some(j),
+    }
+}
+
 // ---------------------------------------------------------------- journal
 
-fn unit_args(name: &str) -> R<Vec<String>> {
-    let units = logs::journal_units(name).ok_or_else(|| format!("Unknown journal source \"{name}\"."))?;
-    if units.is_empty() {
-        return Ok(vec!["-k".into()]);
+fn journal_of(name: &str) -> R<JournalSel> {
+    logs::journal_sel(name).ok_or_else(|| format!("Unknown journal source \"{name}\"."))
+}
+
+/// journalctl arguments of a selection: (options, match terms). Match terms go last on the command line.
+fn sel_args(sel: &JournalSel) -> (Vec<String>, Vec<String>) {
+    match sel {
+        JournalSel::Kernel => (vec!["-k".into()], vec![]),
+        JournalSel::All => (vec![], vec![]),
+        JournalSel::Units(u) => (u.iter().flat_map(|u| ["-u".to_string(), u.clone()]).collect(), vec![]),
+        JournalSel::Any(m) => {
+            let mut t = Vec::new();
+            for (i, x) in m.iter().enumerate() {
+                if i > 0 {
+                    t.push("+".to_string());
+                }
+                t.push(x.clone());
+            }
+            (vec![], t)
+        }
     }
-    Ok(units.into_iter().flat_map(|u| ["-u".to_string(), u]).collect())
 }
 
 fn parse_journal(stdout: &str) -> (Vec<LogEntry>, u64) {
@@ -99,8 +136,8 @@ fn grep_unsupported(stderr: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn journal_query(name: &str, filter: &Filter, m: &Matcher, since: Option<i64>, until: Option<i64>, before: Option<&str>, limit: usize, max_bytes: u64) -> R<Value> {
-    let base = unit_args(name)?;
+async fn journal_query(sel: &JournalSel, filter: &Filter, m: &Matcher, since: Option<i64>, until: Option<i64>, before: Option<&str>, limit: usize, max_bytes: u64) -> R<Value> {
+    let (base, terms) = sel_args(sel);
     let mut cursor = match before {
         Some(p) => Some(p.strip_prefix("c:").ok_or("Invalid journal position.")?.to_string()),
         None => None,
@@ -126,6 +163,7 @@ async fn journal_query(name: &str, filter: &Filter, m: &Matcher, since: Option<i
                 args.push(format!("--case-sensitive={}", filter.case));
             }
         }
+        args.extend(terms.iter().cloned());
         let out = cmd("journalctl").args(&args).timeout(120).output().await?;
         if !out.ok() {
             if use_grep && grep_unsupported(&out.stderr) {
@@ -178,14 +216,15 @@ fn regex_escape(s: &str) -> String {
     o
 }
 
-async fn journal_tail(name: &str, after: Option<&str>, limit: usize) -> R<Value> {
-    let base = unit_args(name)?;
+async fn journal_tail(sel: &JournalSel, after: Option<&str>, limit: usize) -> R<Value> {
+    let (base, terms) = sel_args(sel);
     let mut args: Vec<String> = vec!["-o".into(), "json".into(), "--no-pager".into()];
     args.extend(base);
     match after {
         None => {
             // start at the current end: the cursor of the newest entry (or "now" when there is none)
             args.extend(["-n".into(), "1".into()]);
+            args.extend(terms);
             let out = cmd("journalctl").args(&args).timeout(60).output().await?;
             let (e, _) = parse_journal(&out.stdout);
             let pos = e.last().and_then(|x| x.pos.clone()).map(|c| format!("c:{c}")).unwrap_or_else(|| format!("t:{}", now_ms() / 1000));
@@ -201,6 +240,7 @@ async fn journal_tail(name: &str, after: Option<&str>, limit: usize) -> R<Value>
                 return Err("Invalid journal position.".into());
             }
             args.extend(["-n".into(), limit.to_string()]);
+            args.extend(terms);
         }
     }
     let out = cmd("journalctl").args(&args).timeout(60).output().await?;
@@ -217,13 +257,18 @@ async fn journal_tail(name: &str, after: Option<&str>, limit: usize) -> R<Value>
 
 // ---------------------------------------------------------------- files
 
-/// The live file, then `.1`, then `.2.gz`... (those that exist).
+/// The live file, then `.1` (`.1.gz` without delaycompress, Arch's nginx), then `.2.gz`... (those that exist).
+/// Without those, logrotate's `dateext` names (the RHEL default): `<file>-YYYYMMDD`, `<file>-YYYYMMDD.gz`, newest
+/// first.
 pub fn chain(path: &Path) -> Vec<PathBuf> {
     let mut v = vec![path.to_path_buf()];
     let s = path.to_string_lossy();
     let one = PathBuf::from(format!("{s}.1"));
+    let one_gz = PathBuf::from(format!("{s}.1.gz"));
     if one.exists() {
         v.push(one);
+    } else if one_gz.exists() {
+        v.push(one_gz);
     }
     for n in 2..=6 {
         let gz = PathBuf::from(format!("{s}.{n}.gz"));
@@ -233,12 +278,32 @@ pub fn chain(path: &Path) -> Vec<PathBuf> {
             break;
         }
     }
+    if v.len() == 1 {
+        v.extend(dated(path).into_iter().take(6));
+    }
     v
+}
+
+/// `<file>-<date>[.gz]` siblings (logrotate dateext: 8-10 digits), newest first.
+fn dated(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut found: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let rest = n.strip_prefix(&name)?.strip_prefix('-')?;
+            let date = rest.strip_suffix(".gz").unwrap_or(rest);
+            ((8..=10).contains(&date.len()) && date.bytes().all(|b| b.is_ascii_digit())).then(|| (date.to_string(), e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 fn src_path(src: &LogSrc) -> R<PathBuf> {
     match src {
-        LogSrc::File { id } => logs::file_path(id).map(PathBuf::from).ok_or_else(|| format!("Unknown log file \"{id}\".")),
+        LogSrc::File { id } => logs::file_source(id).and_then(|s| s.path).map(PathBuf::from).ok_or_else(|| format!("Unknown log file \"{id}\".")),
         LogSrc::Site { site, log, engine, .. } => {
             cockpit_proto::validate::slug(site)?;
             Ok(match log {
@@ -528,9 +593,9 @@ fn file_tail_at(path: &Path, after: Option<&str>, limit: usize, offset: i64, now
             parts.push((path.clone(), off));
         }
     } else {
-        // rotated: the rest of the old file (now .1), then the new one from its start
-        let old = PathBuf::from(format!("{}.1", path.display()));
-        if std::fs::metadata(&old).is_ok_and(|m| m.ino() == ino) {
+        // rotated: the rest of the old file (now .1, or <file>-<date> with dateext), then the new one from its start
+        let old = chain(&path).into_iter().skip(1).find(|p| p.extension().is_none_or(|e| e != "gz") && std::fs::metadata(p).is_ok_and(|m| m.ino() == ino));
+        if let Some(old) = old {
             parts.push((old, off));
         }
         parts.push((path.clone(), 0));
@@ -598,8 +663,13 @@ fn file_tail_at(path: &Path, after: Option<&str>, limit: usize, offset: i64, now
 pub async fn query(src: LogSrc, filter: Filter, since: Option<i64>, until: Option<i64>, before: Option<String>, limit: u32, max_bytes: u64) -> R<Value> {
     let m = filter.compile()?;
     let limit = limit.clamp(1, logs::MAX_LIMIT) as usize;
+    if let LogSrc::File { id } = &src {
+        if let Some(sel) = file_backend(id, before.as_deref()) {
+            return journal_query(&sel, &filter, &m, since, until, before.as_deref(), limit, max_bytes).await;
+        }
+    }
     match &src {
-        LogSrc::Journal { name } => journal_query(name, &filter, &m, since, until, before.as_deref(), limit, max_bytes).await,
+        LogSrc::Journal { name } => journal_query(&journal_of(name)?, &filter, &m, since, until, before.as_deref(), limit, max_bytes).await,
         _ => {
             let (offset, now) = (local_offset(), now_ms());
             tokio::task::spawn_blocking(move || file_query_sync(&src, &m, since, until, before.as_deref(), limit, max_bytes, offset, now)).await.map_err(|e| e.to_string())?
@@ -609,8 +679,13 @@ pub async fn query(src: LogSrc, filter: Filter, since: Option<i64>, until: Optio
 
 pub async fn tail(src: LogSrc, after: Option<String>, limit: u32) -> R<Value> {
     let limit = limit.clamp(1, 5000) as usize;
+    if let LogSrc::File { id } = &src {
+        if let Some(sel) = file_backend(id, after.as_deref()) {
+            return journal_tail(&sel, after.as_deref(), limit).await;
+        }
+    }
     match &src {
-        LogSrc::Journal { name } => journal_tail(name, after.as_deref(), limit).await,
+        LogSrc::Journal { name } => journal_tail(&journal_of(name)?, after.as_deref(), limit).await,
         _ => {
             let (offset, now) = (local_offset(), now_ms());
             tokio::task::spawn_blocking(move || file_tail_sync(&src, after.as_deref(), limit, offset, now)).await.map_err(|e| e.to_string())?
@@ -759,6 +834,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn rotation_names_per_family() {
+        let d = crate::testutil::tempdir("logchain");
+        // RHEL: logrotate dateext (plain newest, gzip older ones), newest first
+        let m = d.join("messages");
+        for (n, body) in [("messages", "x"), ("messages-20261123", "a"), ("messages-20261130.gz", "b"), ("messages-20261116.gz", "c"), ("messages-old", "z"), ("messages-2026113", "z")] {
+            write(&d.join(n), body);
+        }
+        let names: Vec<String> = chain(&m).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["messages", "messages-20261130.gz", "messages-20261123", "messages-20261116.gz"]);
+        // Arch's nginx: compress without delaycompress → .1.gz
+        let a = d.join("access.log");
+        write(&a, "x");
+        write(&d.join("access.log.1.gz"), "y");
+        write(&d.join("access.log.2.gz"), "y");
+        let names: Vec<String> = chain(&a).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["access.log", "access.log.1.gz", "access.log.2.gz"]);
+        // Debian: .1 wins, dated names are ignored when numbered ones exist
+        let s = d.join("syslog");
+        write(&s, "x");
+        write(&d.join("syslog.1"), "y");
+        write(&d.join("syslog-20261201"), "z");
+        let names: Vec<String> = chain(&s).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["syslog", "syslog.1"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tail_follows_a_dateext_rotation() {
+        let d = crate::testutil::tempdir("logtaildate");
+        let p = d.join("secure");
+        write(&p, "Dec  5 01:00:00 h sshd[1]: one\n");
+        let r = file_tail_at(&p, None, 100, 0, NOW, false).unwrap();
+        let pos = r["position"].as_str().unwrap().to_string();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        use std::io::Write;
+        f.write_all(b"Dec  5 02:00:00 h sshd[1]: two\n").unwrap();
+        drop(f);
+        std::fs::rename(&p, d.join("secure-20261205")).unwrap();
+        write(&p, "Dec  5 03:00:00 h sshd[1]: three\n");
+        let r = file_tail_at(&p, Some(&pos), 100, 0, NOW, false).unwrap();
+        let msgs: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|e| e["message"].as_str().unwrap()).collect();
+        assert_eq!(msgs, ["Dec  5 02:00:00 h sshd[1]: two", "Dec  5 03:00:00 h sshd[1]: three"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn debian_file_sources_read_files() {
+        // the generic Debian host of the tests: no journal twin, files as before the port
+        assert_eq!(file_backend("syslog", None), None);
+        assert_eq!(file_backend("auth", Some("c:x")), None);
+        assert_eq!(src_path(&LogSrc::File { id: "auth".into() }).unwrap(), PathBuf::from("/var/log/auth.log"));
+        assert!(src_path(&LogSrc::File { id: "pacman".into() }).is_err());
+        let s = logs::FileSource { path: None, journal: Some(JournalSel::All) };
+        assert_eq!(file_size(&s), Some(0));
+        assert_eq!(file_size(&logs::FileSource { path: Some("/nonexistent/x.log"), journal: None }), None);
+    }
+
     /// Needs a readable journal (run by hand: cargo test -p cockpit-agent journal_live -- --ignored).
     #[tokio::test]
     #[ignore]
@@ -791,8 +924,11 @@ mod tests {
         assert!(!unit_matches("dovecot.service", &units));
         assert_eq!(regex_escape("a.b(c)-d"), r"a\.b\(c\)\-d");
         assert!(grep_unsupported("Compiled without pattern matching support"));
-        assert!(unit_args("nginx").unwrap().contains(&"nginx.service".to_string()));
-        assert_eq!(unit_args("kernel").unwrap(), vec!["-k".to_string()]);
-        assert!(unit_args("sshd;id").is_err());
+        assert!(sel_args(&journal_of("nginx").unwrap()).0.contains(&"nginx.service".to_string()));
+        assert_eq!(sel_args(&journal_of("kernel").unwrap()), (vec!["-k".to_string()], vec![]));
+        assert!(journal_of("sshd;id").is_err());
+        assert_eq!(sel_args(&JournalSel::All), (vec![], vec![]));
+        let any = JournalSel::Any(vec!["SYSLOG_FACILITY=4".into(), "SYSLOG_FACILITY=10".into()]);
+        assert_eq!(sel_args(&any), (vec![], vec!["SYSLOG_FACILITY=4".to_string(), "+".into(), "SYSLOG_FACILITY=10".into()]));
     }
 }

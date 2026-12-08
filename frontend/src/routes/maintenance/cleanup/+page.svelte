@@ -2,7 +2,7 @@
 	// Phase 12 F14-A: disk cleanup assistant (admin). Scan → choose categories/items (each shows the exact command) → run.
 	import { t } from '#lib/i18n.svelte.ts';
 	import { onMount } from 'svelte';
-	import { api } from '#lib/api.ts';
+	import { api, platformInfo } from '#lib/api.ts';
 	import { toasts, dialogs, runJob, errorText } from '#lib/ui.svelte.ts';
 	import { session } from '#lib/session.svelte.ts';
 	import type { CleanupScan, CleanupSchedule } from '#lib/types.ts';
@@ -18,6 +18,9 @@
 	let open = $state<Set<string>>(new Set());
 	let sched = $state<CleanupSchedule | null>(null);
 	const SAFE = ['journal', 'apt_cache', 'docker_dangling', 'rotated_logs'];
+	// "apt_cache" is the package cache of this server's package manager (dnf, pacman on RHEL / Arch)
+	let pkg = $state<'apt' | 'dnf' | 'pacman'>('apt');
+	const fallbackLabel = (k: string) => (k === 'apt_cache' ? t('Package cache ({p})', { p: pkg }) : k);
 
 	async function load() {
 		scanning = true;
@@ -36,6 +39,7 @@
 	onMount(() => {
 		load();
 		api.maintenance.cleanupSchedule().then((s) => (sched = s)).catch(() => {});
+		platformInfo().then((p) => (pkg = p.pkg)).catch(() => {});
 	});
 
 	const selectedBytes = $derived((scan?.categories ?? []).flatMap((c) => c.items).filter((i) => sel.has(i.id)).reduce((a, i) => a + i.bytes, 0));
@@ -147,7 +151,7 @@
 				</div>
 				<div class="flex flex-wrap gap-1.5">
 					{#each SAFE as k (k)}
-						{@const label = scan?.categories.find((c) => c.id === k)?.label ?? k}
+						{@const label = scan?.categories.find((c) => c.id === k)?.label ?? fallbackLabel(k)}
 						<button type="button" class="chip {sched.items.includes(k) ? 'chip-on' : ''}" aria-pressed={sched.items.includes(k)} onclick={() => (sched!.items = sched!.items.includes(k) ? sched!.items.filter((x) => x !== k) : [...sched!.items, k])}>{label}</button>
 					{/each}
 				</div>

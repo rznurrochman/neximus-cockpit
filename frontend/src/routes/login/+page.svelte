@@ -145,7 +145,7 @@
 					{#if denied}<ShieldAlert size={15} class="mt-0.5 shrink-0" />{/if}
 					<div>
 						{error}
-						{#if denied}<div class="mt-1 text-[12px] opacity-90">{t('This address is not on the panel allowlist. Ask an administrator, or reset it on the server with: cockpit admin --allow-ip-reset')}</div>{/if}
+						{#if denied}<div class="mt-1 text-[12px] opacity-90">{t('This address is not on the panel allowlist. Ask an administrator, or reset it on the server with: neximus admin --allow-ip-reset')}</div>{/if}
 					</div>
 				</div>
 			{/if}

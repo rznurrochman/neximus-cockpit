@@ -4,7 +4,8 @@
 	import { t, i18n } from '#lib/i18n.svelte.ts';
 	import { tick } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { api } from '#lib/api.ts';
+	import { api, platformInfo } from '#lib/api.ts';
+	import type { PlatformFamily } from '#lib/types.ts';
 	import { modules, extraPages } from '#lib/nav.ts';
 	import { session } from '#lib/session.svelte.ts';
 	import { palette, theme, toasts, dialogs, runJob } from '#lib/ui.svelte.ts';
@@ -107,6 +108,9 @@
 		}
 	}
 
+	// the server's family: log links differ on Arch (its "syslog" source is the whole journal)
+	let family = $state<PlatformFamily | null>(null);
+
 	// ---- open / close
 	$effect(() => {
 		if (palette.open) {
@@ -116,6 +120,7 @@
 			hits = [];
 			sel = 0;
 			loadRecent();
+			if (session.isAdmin && !family) platformInfo().then((p) => (family = p.family)).catch(() => {});
 			tick().then(() => input?.focus());
 		}
 	});
@@ -225,7 +230,9 @@
 			a.push({ id: 'a:logs-nginx', group: 'Actions', label: t('Open logs for nginx'), icon: Logs, keywords: 'log journal web server error', href: '/logs?sources=journal:nginx,file:nginx-error' });
 			a.push({ id: 'a:logs-mail', group: 'Actions', label: t('Follow mail logs'), icon: Radio, keywords: 'log postfix dovecot rspamd live tail', href: '/logs?sources=journal:postfix,journal:dovecot,journal:rspamd&live=1' });
 			a.push({ id: 'a:logs-auth', group: 'Actions', label: t('SSH login log'), icon: Logs, keywords: 'log auth ssh login security', href: '/logs?sources=file:auth' });
-			a.push({ id: 'a:logs-errors', group: 'Actions', label: t('Errors of the last hour'), icon: Logs, keywords: 'log error syslog kernel', href: '/logs?sources=file:syslog,journal:kernel,journal:nginx,journal:mariadb&level=error' });
+			// Arch writes no syslog file: its "syslog" source is the whole journal, which already holds the others
+			const errors = family === 'arch' ? 'file:syslog' : 'file:syslog,journal:kernel,journal:nginx,journal:mariadb';
+			a.push({ id: 'a:logs-errors', group: 'Actions', label: t('Errors of the last hour'), icon: Logs, keywords: 'log error syslog kernel', href: `/logs?sources=${errors}&level=error` });
 		}
 		if (!ro) a.push({ id: 'a:telegram', group: 'Actions', label: t('Connect Telegram'), icon: Send, keywords: 'telegram bot pair qr hubungkan notifikasi', href: '/account#telegram' });
 		if (session.can('can_manage_docker') || session.hasShare(['container', 'stack'])) {

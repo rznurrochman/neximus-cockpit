@@ -1,0 +1,19 @@
+; cPanel first:110.0.17 (update_time):1700000000
+$TTL 14400
+example.com.	86400	IN	SOA	ns1.example.net.	hostmaster.example.com.	(
+		2024010101	;Serial Number
+		3600	;refresh
+		1800	;retry
+		1209600	;expire
+		86400	)
+example.com.	86400	IN	NS	ns1.example.net.
+example.com.	14400	IN	A	203.0.113.10
+mail	14400	IN	CNAME	example.com.
+www	14400	IN	CNAME	example.com.
+blog	14400	IN	A	203.0.113.10
+static	14400	IN	A	203.0.113.10
+app	14400	IN	A	203.0.113.10
+cpanel	14400	IN	A	203.0.113.10
+example.com.	14400	IN	MX	0 example.com.
+example.com.	14400	IN	TXT	"v=spf1 +a +mx +ip4:203.0.113.10 ~all"
+default._domainkey	14400	IN	TXT	"v=DKIM1; k=rsa; p=MIIBIjANBgkq"

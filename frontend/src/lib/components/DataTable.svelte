@@ -51,7 +51,8 @@
 		loadingRows = 5,
 		rowClass,
 		defaultSort,
-		bare = false
+		bare = false,
+		oncontextrow
 	}: {
 		key: string;
 		rows: T[] | null;
@@ -73,7 +74,42 @@
 		defaultSort?: { key: string; dir: 'asc' | 'desc' };
 		/** no toolbar border/padding (tables inside cards that have their own header) */
 		bare?: boolean;
+		/** right-click (or long-press on touch, or the context-menu key) on a row: `rows` is the current selection when
+		 *  the row is part of it, otherwise just that row */
+		oncontextrow?: (r: T, rows: T[], at: { x: number; y: number }) => void;
 	} = $props();
+
+	// long-press on touch screens opens the same menu as a right-click
+	let press: { t: ReturnType<typeof setTimeout>; x: number; y: number } | null = null;
+	function rowsFor(r: T): T[] {
+		return selected.has(rowId(r)) ? selRows : [r];
+	}
+	function contextRow(r: T, e: MouseEvent) {
+		if (!oncontextrow) return;
+		// a real right-click inside an editable field keeps the browser menu (copy/paste)
+		const tgt = e.target as HTMLElement | null;
+		if (tgt?.closest('input, textarea, select, [contenteditable="true"]')) return;
+		e.preventDefault();
+		let { clientX: x, clientY: y } = e;
+		if (e.button === 0 && x === 0 && y === 0) {
+			// keyboard (ContextMenu key / Shift+F10): open next to the focused row
+			const b = (tgt?.closest('tr') ?? tgt)?.getBoundingClientRect();
+			if (b) ({ x, y } = { x: b.left + 24, y: b.bottom });
+		}
+		oncontextrow(r, rowsFor(r), { x, y });
+	}
+	function pressStart(r: T, e: PointerEvent) {
+		if (!oncontextrow || e.pointerType !== 'touch') return;
+		const { clientX: x, clientY: y } = e;
+		press = { x, y, t: setTimeout(() => { press = null; navigator.vibrate?.(10); oncontextrow?.(r, rowsFor(r), { x, y }); }, 500) };
+	}
+	function pressMove(e: PointerEvent) {
+		if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) pressEnd();
+	}
+	function pressEnd() {
+		if (press) clearTimeout(press.t);
+		press = null;
+	}
 
 	type Saved = { sort?: { key: string; dir: 'asc' | 'desc' } | null; filters?: Record<string, string> };
 	const storeKey = $derived(`cockpit.table.${key}`);
@@ -271,7 +307,15 @@
 			<tbody>
 				{#each visible as r, i (rowId(r))}
 					{@const id = rowId(r)}
-					<tr data-row class="{selected.has(id) ? 'row-selected' : ''} {rowClass ? rowClass(r) : ''}">
+					<tr
+						data-row
+						class="{selected.has(id) ? 'row-selected' : ''} {rowClass ? rowClass(r) : ''}"
+						oncontextmenu={oncontextrow ? (e) => contextRow(r, e) : undefined}
+						onpointerdown={oncontextrow ? (e) => pressStart(r, e) : undefined}
+						onpointermove={oncontextrow ? pressMove : undefined}
+						onpointerup={oncontextrow ? pressEnd : undefined}
+						onpointercancel={oncontextrow ? pressEnd : undefined}
+					>
 						{#if canSelect}
 							<td class="cell-check w-8">
 								<input

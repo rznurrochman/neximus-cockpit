@@ -626,7 +626,8 @@ async fn php_versions(State(state): State<AppState>, _user: CurrentUser) -> AppR
     let v = state.agent.call("system", Op::PhpVersions).await.unwrap_or(json!({}));
     Ok(Json(json!({
         "installed": v.get("installed").cloned().unwrap_or(json!([])),
-        "available": cockpit_proto::php::PHP_VERSIONS,
+        // what this distribution can install (agent: Remi / Arch repositories), the static list with an older agent
+        "available": v.get("available").cloned().unwrap_or(json!(cockpit_proto::php::PHP_VERSIONS)),
         "lsphp_installed": v.get("lsphp").cloned().unwrap_or(json!([])),
         "lsphp_available": cockpit_proto::php::LSPHP_VERSIONS,
     })))

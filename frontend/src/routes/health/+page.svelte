@@ -13,8 +13,18 @@
 	import RedisMigrationCard from '#lib/components/health/RedisMigrationCard.svelte';
 	import { RefreshCw, CircleCheck, CircleAlert, TriangleAlert, ArrowRight, Download, Power, X, Plus, Trash2, RotateCcw, ShieldCheck } from '@lucide/svelte';
 
+	// RHEL / Arch port: the update mechanism of this server (unattended-upgrades, dnf-automatic, or check + notify only)
+	type Mechanism = 'unattended' | 'dnf_automatic' | 'notify_only';
+	type Updates = HealthUpdates & {
+		mechanism?: Mechanism;
+		pkg?: 'apt' | 'dnf' | 'pacman';
+		family?: 'debian' | 'rhel' | 'arch';
+		pattern_syntax?: 'regex' | 'glob';
+		checked_at?: number | null;
+		unattended: HealthUpdates['unattended'] & { missing?: string[] };
+	};
 	let h = $state<Health | null>(null);
-	let upd = $state<HealthUpdates | null>(null);
+	let upd = $state<Updates | null>(null);
 	let rb = $state<RebootState | null>(null);
 	let bl = $state<string[]>([]);
 	let unattended = $state(true);
@@ -28,7 +38,7 @@
 		try {
 			const [a, u] = await Promise.all([api.health.get(), api.health.updates()]);
 			h = a;
-			upd = u;
+			upd = u as Updates;
 			rb = u.reboot;
 			bl = [...u.unattended.blacklist];
 			unattended = u.unattended.enabled;
@@ -62,7 +72,10 @@
 	async function installNow() {
 		const ok = await dialogs.confirm({
 			title: t('Install security updates now?'),
-			body: t('Runs unattended-upgrade with the exclusions below. Mail, Redis and Docker are never restarted by package scripts.'),
+			body:
+				mech === 'dnf_automatic'
+					? t('Runs dnf upgrade --security with the exclusions below. Mail, Redis and Docker are never restarted by package scripts.')
+					: t('Runs unattended-upgrade with the exclusions below. Mail, Redis and Docker are never restarted by package scripts.'),
 			confirm: t('Install')
 		});
 		if (!ok) return;
@@ -72,7 +85,7 @@
 	async function saveUpdates() {
 		saveErr = '';
 		try {
-			upd = await api.health.setUpdates({ enabled: unattended, blacklist: bl.map((x) => x.trim()).filter(Boolean) });
+			upd = (await api.health.setUpdates({ enabled: unattended, blacklist: bl.map((x) => x.trim()).filter(Boolean) })) as Updates;
 			bl = [...upd.unattended.blacklist];
 			toasts.ok(t('Update policy saved'));
 		} catch (e) {
@@ -112,6 +125,18 @@
 			rb = await api.health.reboot();
 		} catch (e) {
 			toasts.error(e);
+		}
+	}
+	const mech = $derived<Mechanism>(upd?.mechanism ?? 'unattended');
+	const notifyOnly = $derived(mech === 'notify_only');
+	const busyText = $derived({ apt: t('apt is busy right now'), dnf: t('dnf is busy right now'), pacman: t('pacman is busy right now') }[upd?.pkg ?? 'apt']);
+	async function installChecker() {
+		saveErr = '';
+		try {
+			upd = (await api.health.setUpdates({ enabled: true, blacklist: [] })) as Updates;
+			toasts.ok(t('Update check installed'));
+		} catch (e) {
+			saveErr = errorText(e);
 		}
 	}
 	const lastLabel = (s: string) => ({ done: t('done'), failed: t('failed'), postponed: t('postponed'), skipped: t('skipped') })[s] ?? s;
@@ -161,7 +186,7 @@
 				</div>
 			{/if}
 			<div class="flex flex-wrap items-end gap-3">
-				<Toggle checked={rb.auto_enabled} label={t('Automatic reboot when needed')} hint={t('Only when a reboot is required; postponed while a backup, restore, Redis migration or apt runs. Telegram before and after.')} disabled={session.readOnly} onchange={(v: boolean) => saveReboot({ auto_enabled: v })} />
+				<Toggle checked={rb.auto_enabled} label={t('Automatic reboot when needed')} hint={upd?.pkg && upd.pkg !== 'apt' ? t('Only when a reboot is required; postponed while a backup, restore or package job runs. Telegram before and after.') : t('Only when a reboot is required; postponed while a backup, restore, Redis migration or apt runs. Telegram before and after.')} disabled={session.readOnly} onchange={(v: boolean) => saveReboot({ auto_enabled: v })} />
 				<div>
 					<label class="label" for="rbt">{t('At (WIB)')}</label>
 					<input id="rbt" class="input h-8 w-28 font-mono" type="time" value={rb.time} disabled={session.readOnly || !rb.auto_enabled} onchange={(e) => saveReboot({ time: e.currentTarget.value })} />
@@ -208,28 +233,44 @@
 			{#if upd}<span class="pill {upd.pending.filter((p) => p.security).length ? 'pill-amber' : 'pill-green'}">{t('{n} pending', { n: upd.pending.filter((p) => p.security).length })}</span>{/if}
 		</div>
 		{#if upd}
-			{#if !upd.unattended.installed}<p class="text-[13px] text-[var(--amber)]">{t('unattended-upgrades is not installed.')}</p>{/if}
-			<Toggle bind:checked={unattended} label={t('Install security updates automatically')} hint={t('Every day; the packages matching the exclusions below are left for a manual update.')} disabled={session.readOnly} />
-			<div>
-				<span class="label">{t('Excluded packages (regular expressions)')}</span>
-				<ul class="space-y-1">
-					{#each bl as _, i (i)}
-						<li class="flex gap-1.5">
-							<input class="input h-8 min-w-0 flex-1 font-mono text-[12px]" bind:value={bl[i]} aria-label={t('Pattern')} maxlength="100" />
-							<button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label={t('Remove')} onclick={() => (bl = bl.filter((__, j) => j !== i))}><Trash2 size={14} /></button>
-						</li>
-					{/each}
-				</ul>
-				<div class="mt-2 flex flex-wrap gap-2">
-					<button type="button" class="btn btn-sm" onclick={() => (bl = [...bl, ''])}><Plus size={14} /> {t('Add')}</button>
-					<button type="button" class="btn btn-sm" onclick={() => (bl = [...upd!.unattended.default_blacklist])}><RotateCcw size={14} /> {t('Default (docker, mariadb, mail, nginx, redis)')}</button>
+			{#if notifyOnly}
+				<p class="text-[13px]">
+					{upd.family === 'arch'
+						? t('Arch Linux is a rolling release: updates are checked every few hours and reported (security fixes first), never installed automatically. Upgrade the whole system from Services when convenient.')
+						: t('CentOS Stream publishes no security errata: updates are checked and reported, never installed automatically. Upgrade from Services → Packages.')}
+				</p>
+				{#if upd.checked_at}<p class="hint">{t('Last check {d}', { d: ago(upd.checked_at) })}</p>{/if}
+				{#if upd.unattended.missing?.length}
+					<p class="text-[13px] text-[var(--amber)]">{t('The update check needs: {p}', { p: upd.unattended.missing.join(', ') })}</p>
+					{#if saveErr}<div class="rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2 text-[13px] text-red-600 dark:text-red-400" role="alert">{saveErr}</div>{/if}
+					<div class="flex justify-end">
+						<button class="btn btn-primary" onclick={installChecker} disabled={session.readOnly || upd.apt_busy} title={upd.family === 'arch' ? t('Installed with pacman -Syu (a full system upgrade).') : ''}><Download size={15} /> {t('Install the update check')}</button>
+					</div>
+				{/if}
+			{:else}
+				{#if !upd.unattended.installed}<p class="text-[13px] text-[var(--amber)]">{mech === 'dnf_automatic' ? t('dnf-automatic is not installed: switching the automatic updates on installs it.') : t('unattended-upgrades is not installed.')}</p>{/if}
+				<Toggle bind:checked={unattended} label={t('Install security updates automatically')} hint={t('Every day; the packages matching the exclusions below are left for a manual update.')} disabled={session.readOnly} />
+				<div>
+					<span class="label">{upd.pattern_syntax === 'glob' ? t('Excluded packages (dnf patterns, e.g. nginx*)') : t('Excluded packages (regular expressions)')}</span>
+					<ul class="space-y-1">
+						{#each bl as _, i (i)}
+							<li class="flex gap-1.5">
+								<input class="input h-8 min-w-0 flex-1 font-mono text-[12px]" bind:value={bl[i]} aria-label={t('Pattern')} maxlength="100" />
+								<button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label={t('Remove')} onclick={() => (bl = bl.filter((__, j) => j !== i))}><Trash2 size={14} /></button>
+							</li>
+						{/each}
+					</ul>
+					<div class="mt-2 flex flex-wrap gap-2">
+						<button type="button" class="btn btn-sm" onclick={() => (bl = [...bl, ''])}><Plus size={14} /> {t('Add')}</button>
+						<button type="button" class="btn btn-sm" onclick={() => (bl = [...upd!.unattended.default_blacklist])}><RotateCcw size={14} /> {t('Default (docker, mariadb, mail, nginx, redis)')}</button>
+					</div>
 				</div>
-			</div>
-			{#if saveErr}<div class="rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2 text-[13px] text-red-600 dark:text-red-400" role="alert">{saveErr}</div>{/if}
-			<div class="flex flex-wrap justify-end gap-2">
-				<button class="btn" onclick={installNow} disabled={session.readOnly || upd.apt_busy} title={upd.apt_busy ? t('apt is busy right now') : ''}><Download size={15} /> {t('Install security updates now')}</button>
-				<button class="btn btn-primary" onclick={saveUpdates} disabled={session.readOnly}>{t('Save')}</button>
-			</div>
+				{#if saveErr}<div class="rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2 text-[13px] text-red-600 dark:text-red-400" role="alert">{saveErr}</div>{/if}
+				<div class="flex flex-wrap justify-end gap-2">
+					<button class="btn" onclick={installNow} disabled={session.readOnly || upd.apt_busy} title={upd.apt_busy ? busyText : ''}><Download size={15} /> {t('Install security updates now')}</button>
+					<button class="btn btn-primary" onclick={saveUpdates} disabled={session.readOnly}>{t('Save')}</button>
+				</div>
+			{/if}
 		{:else if loading}
 			<div class="skeleton h-40"></div>
 		{:else}

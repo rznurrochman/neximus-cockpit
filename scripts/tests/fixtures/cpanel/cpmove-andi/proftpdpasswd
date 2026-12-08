@@ -1,0 +1,6 @@
+andi:$6$saltsalt$6e8NnKz9a1pZr1hq0hFqz1lFv7bS1dR3OaGJ7f7Y5jQ0hN9oVv1xKk2yQwY8u6e8NnKz9a1pZr1hq0hFqz1lFv7b:1001:1001::/home/andi:/bin/bash
+deploy@example.com:$6$abcdefgh$Kq2b4oFz7sY1wR8vT3nM6pL0xC5dG9hJ2kE4uA7iB1oN3qS6tV8yW0zX2cD4fH6jK8mP0rT2vX4zB6dF8hJ0lN2:1001:1001:andi:/home/andi/public_html/example.net:/bin/ftpsh
+uploads:$1$abcdefgh$Q2w3e4r5t6y7u8i9o0p1a.:1001:1001:andi:/home/andi/public_html/wp-content/uploads:/bin/ftpsh
+weird@example.com:{MD5}XrY7qyI5Nz2Lk9sQ==:1001:1001:andi:/home/andi/public_html:/bin/ftpsh
+outside@example.com:$6$abcdefgh$xyz0123456789abcdefghij:1001:1001:andi:/tmp/elsewhere:/bin/ftpsh
+andi_logs:$6$saltsalt$abc0123456789abcdefghij:1001:1001:andi:/usr/local/apache/domlogs/andi:/bin/ftpsh

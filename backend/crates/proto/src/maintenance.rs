@@ -1,16 +1,17 @@
 //! Phase 12 (F1 health center, F14 cleanup + Redis migration): shapes shared by the API and the agent, and the
 //! pure parts (apt output parsing, the unattended-upgrades drop-in, health scoring, Redis config and keyspace
 //! handling, cleanup path rules) so they can be unit-tested without a server.
+use crate::platform::{AutoUpdates, Family, Platform};
 use crate::validate::V;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 // ------------------------------------------------------------------ unattended-upgrades
 
-pub const UNATTENDED_DROPIN: &str = "/etc/apt/apt.conf.d/52cockpit-unattended";
+pub const UNATTENDED_DROPIN: &str = "/etc/apt/apt.conf.d/52neximus-unattended";
 pub const REBOOT_REQUIRED: &str = "/var/run/reboot-required";
 pub const REBOOT_REQUIRED_PKGS: &str = "/var/run/reboot-required.pkgs";
-pub const ADMIN_PASSWORD_FILE: &str = "/root/cockpit-admin-password.txt";
+pub const ADMIN_PASSWORD_FILE: &str = "/root/neximus-admin-password.txt";
 
 /// Packages kept out of automatic security updates (owner decision, 6 Dec 2026): their updates restart services
 /// that must not go down unannounced. Regexes, as unattended-upgrades matches them.
@@ -27,11 +28,207 @@ pub fn blacklist_entry(e: &str) -> V {
     Ok(())
 }
 
+/// The exclusion list of this host's update mechanism: apt regexes (Debian), dnf globs (RHEL). Notify-only hosts
+/// (CentOS Stream, Arch) accept either form (the list is only used to mark packages "manual").
 pub fn blacklist(list: &[String]) -> V {
+    blacklist_for(crate::platform::host().auto_updates(), list)
+}
+
+pub fn blacklist_for(mech: AutoUpdates, list: &[String]) -> V {
     if list.len() > 50 {
         return Err("At most 50 package patterns.".into());
     }
-    list.iter().try_for_each(|e| blacklist_entry(e))
+    match mech {
+        AutoUpdates::DnfAutomatic => list.iter().try_for_each(|e| glob_entry(e)),
+        AutoUpdates::Unattended => list.iter().try_for_each(|e| blacklist_entry(e)),
+        AutoUpdates::NotifyOnly => list.iter().try_for_each(|e| if glob_entry(e).is_ok() { Ok(()) } else { blacklist_entry(e) }),
+    }
+}
+
+// ------------------------------------------------------------------ per platform (RHEL: dnf-automatic, Arch/Stream: notify only)
+
+
+/// dnf-automatic's configuration, managed by the panel on Rocky/Alma/RHEL.
+pub const AUTOMATIC_CONF: &str = "/etc/dnf/automatic.conf";
+/// The timers of dnf-automatic: the panel uses the first (it honours apply_updates), the second always installs.
+pub const AUTOMATIC_TIMER: &str = "dnf-automatic.timer";
+pub const AUTOMATIC_INSTALL_TIMER: &str = "dnf-automatic-install.timer";
+
+/// The default exclusions of a platform: the same critical packages everywhere, in the syntax of its mechanism.
+pub fn default_blacklist(p: &Platform) -> Vec<String> {
+    let v: &[&str] = match p.family {
+        Family::Debian => CRITICAL_BLACKLIST,
+        Family::Rhel => crate::platform::DNF_CRITICAL_EXCLUDES,
+        Family::Arch => &[],
+    };
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// A dnf `exclude=` glob: package name characters and `* ? [ ]` (no spaces or commas: they separate entries).
+pub fn glob_entry(e: &str) -> V {
+    let ok = !e.is_empty() && e.len() <= 100 && e.chars().any(|c| c.is_ascii_alphanumeric()) && e.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+*?[]".contains(c));
+    if !ok {
+        return Err(format!("\"{e}\" is not a valid package pattern (letters, digits, - _ . + and the wildcards * ? [ ])."));
+    }
+    Ok(())
+}
+
+/// Shell-style glob as dnf matches package names: `*`, `?`, `[abc]` / `[a-z]`.
+pub fn glob_match(pattern: &str, name: &str) -> bool {
+    fn m(p: &[char], n: &[char]) -> bool {
+        match p.first() {
+            None => n.is_empty(),
+            Some('*') => (0..=n.len()).any(|i| m(&p[1..], &n[i..])),
+            Some('?') => !n.is_empty() && m(&p[1..], &n[1..]),
+            Some('[') => {
+                let Some(end) = p.iter().position(|c| *c == ']') else { return !n.is_empty() && n[0] == '[' && m(&p[1..], &n[1..]) };
+                let set = &p[1..end];
+                let Some(c) = n.first() else { return false };
+                let mut hit = false;
+                let mut i = 0;
+                while i < set.len() {
+                    if i + 2 < set.len() && set[i + 1] == '-' {
+                        hit |= set[i] <= *c && *c <= set[i + 2];
+                        i += 3;
+                    } else {
+                        hit |= set[i] == *c;
+                        i += 1;
+                    }
+                }
+                hit && m(&p[end + 1..], &n[1..])
+            }
+            Some(c) => n.first() == Some(c) && m(&p[1..], &n[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    m(&p, &n)
+}
+
+/// A package matches the exclusion list (regexes on Debian, globs elsewhere).
+pub fn excluded(mech: AutoUpdates, list: &[String], package: &str) -> bool {
+    match mech {
+        AutoUpdates::Unattended => list.iter().filter_map(|e| regex::Regex::new(e).ok()).any(|r| r.is_match(package)),
+        _ => list.iter().any(|g| glob_match(g, package)),
+    }
+}
+
+/// What the panel reads back from automatic.conf.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomaticConf {
+    pub upgrade_type: String,
+    pub download_updates: bool,
+    pub apply_updates: bool,
+    pub excludes: Vec<String>,
+    /// the panel wrote it
+    pub managed: bool,
+}
+
+const MANAGED_MARK: &str = "# Managed by Neximus Cockpit (Health center): edit it from the panel, not by hand.";
+
+fn ini_sections(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            out.push((t[1..t.len() - 1].trim().to_string(), vec![l.to_string()]));
+        } else if let Some(last) = out.last_mut() {
+            last.1.push(l.to_string());
+        }
+    }
+    out
+}
+
+fn ini_key(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    if t.starts_with('#') || t.starts_with(';') {
+        return None;
+    }
+    let (k, v) = t.split_once('=')?;
+    Some((k.trim().to_string(), v.trim().to_string()))
+}
+
+fn yes(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on")
+}
+
+pub fn parse_automatic(text: &str) -> AutomaticConf {
+    let mut c = AutomaticConf { managed: text.lines().any(|l| l.trim() == MANAGED_MARK), ..Default::default() };
+    for (sec, lines) in ini_sections(text) {
+        for (k, v) in lines.iter().filter_map(|l| ini_key(l)) {
+            match (sec.as_str(), k.as_str()) {
+                ("commands", "upgrade_type") => c.upgrade_type = v,
+                ("commands", "download_updates") => c.download_updates = yes(&v),
+                ("commands", "apply_updates") => c.apply_updates = yes(&v),
+                ("base", "exclude") | ("base", "excludepkgs") => c.excludes = v.split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                _ => {}
+            }
+        }
+    }
+    c
+}
+
+/// dnf-automatic's file with the panel's policy, everything else kept (comments, emitters, e-mail): security
+/// updates only, downloaded and applied when `enabled`, never a reboot by dnf-automatic (the panel reboots at the
+/// owner's hour), the critical packages excluded in `[base]`.
+pub fn render_automatic(orig: &str, enabled: bool, excludes: &[String]) -> String {
+    let flag = if enabled { "yes" } else { "no" };
+    let want: [(&str, &str, String); 5] = [
+        ("commands", "upgrade_type", "security".into()),
+        ("commands", "download_updates", flag.into()),
+        ("commands", "apply_updates", flag.into()),
+        ("commands", "reboot", "never".into()),
+        ("base", "exclude", excludes.join(" ")),
+    ];
+    let mut secs = ini_sections(orig);
+    for (sec, key, val) in &want {
+        // `reboot` only exists from dnf 4.10 (EL9): never added to an EL8 file that does not know it
+        let optional = *key == "reboot";
+        let idx = match secs.iter().position(|(n, _)| n == sec) {
+            Some(i) => i,
+            None if optional => continue,
+            None => {
+                secs.push((sec.to_string(), vec![format!("[{sec}]")]));
+                secs.len() - 1
+            }
+        };
+        let lines = &mut secs[idx].1;
+        let found: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| ini_key(l).is_some_and(|(k, _)| k == *key || (*key == "exclude" && k == "excludepkgs"))).map(|(i, _)| i).collect();
+        if let Some(first) = found.first() {
+            lines[*first] = format!("{key} = {val}");
+            for i in found.iter().skip(1).rev() {
+                lines.remove(*i);
+            }
+        } else if !optional {
+            // after the header and its comments, before a trailing blank line
+            let mut at = lines.len();
+            while at > 1 && lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            lines.insert(at, format!("{key} = {val}"));
+        }
+    }
+    let mut out = String::new();
+    if !orig.lines().any(|l| l.trim() == MANAGED_MARK) {
+        out.push_str(MANAGED_MARK);
+        out.push('\n');
+    }
+    for (_, lines) in secs {
+        for l in lines {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A rotated log file name of a platform: Debian as `is_rotated_log`; RHEL's logrotate also writes uncompressed
+/// date suffixes (`maillog-20261201`, `secure-20261201`).
+pub fn is_rotated_log_on(family: Family, name: &str) -> bool {
+    if is_rotated_log(name) {
+        return true;
+    }
+    family != Family::Debian && name.rsplit_once('-').is_some_and(|(base, d)| !base.is_empty() && d.len() == 8 && d.chars().all(|c| c.is_ascii_digit()) && d.starts_with("20"))
 }
 
 /// The apt.conf drop-in. Reboots are left to the panel (at the owner's chosen time), never to unattended-upgrades.
@@ -223,14 +420,11 @@ pub fn cleanup_path(p: &str) -> V {
     let ok = match parts.as_slice() {
         // /var/www/users/<u>/sites/<site>.before-restore-<ts>
         ["var", "www", "users", u, "sites", s] => crate::validate::username(u).is_ok() && s.contains(".before-restore-") && !s.starts_with('.'),
-        ["usr", "local", "bin", f] => f.starts_with("cockpit") && f.ends_with(".prev") && !f.contains('/'),
-        ["root", f] => {
-            (f.starts_with("cockpit-") && (f.ends_with(".prev") || f.starts_with("cockpit-deploy-")))
-                || (f.ends_with(".new.tar.gz") && f.starts_with("cockpit"))
-        }
-        ["var", "lib", "cockpit", f] => f.starts_with("cockpit.db.pre-"),
+        ["usr", "local", "bin", f] => is_bin_leftover(f),
+        ["root", f] => is_deploy_leftover(f),
+        ["var", "lib", "neximus", f] => f.starts_with("cockpit.db.pre-"),
         ["var", "cache", "nginx", rest @ ..] | ["var", "cache", "lsws", rest @ ..] => !rest.is_empty(),
-        ["var", "lib", "cockpit", "backups", owner, f] => {
+        ["var", "lib", "neximus", "backups", owner, f] => {
             *owner != "full" && crate::validate::username(owner).is_ok() && !f.starts_with('.') && !f.is_empty()
         }
         _ => false,
@@ -239,6 +433,24 @@ pub fn cleanup_path(p: &str) -> V {
         return bad();
     }
     Ok(())
+}
+
+/// Release prefixes of the panel's binaries and tarballs: "neximus" now, "cockpit" before release 0.2.
+const RELEASE_PREFIXES: [&str; 2] = ["neximus", "cockpit"];
+
+/// /usr/local/bin/<f>: a binary kept by a deploy (`neximus.prev`, `neximus-agent.prev`, old `cockpit*.prev`).
+pub fn is_bin_leftover(f: &str) -> bool {
+    RELEASE_PREFIXES.iter().any(|p| f.starts_with(p)) && f.ends_with(".prev") && !f.contains('/')
+}
+
+/// /root/<f>: an unpacked or downloaded release left by a deploy (`neximus-0.2.0-x86_64.prev`,
+/// `neximus-deploy-<ts>`, `neximus-0.2.0-x86_64.new.tar.gz`, and the same with the old `cockpit` prefix).
+pub fn is_deploy_leftover(f: &str) -> bool {
+    !f.contains('/')
+        && RELEASE_PREFIXES.iter().any(|p| {
+            f.strip_prefix(p).and_then(|r| r.strip_prefix('-')).is_some_and(|r| f.ends_with(".prev") || r.starts_with("deploy-"))
+                || (f.starts_with(p) && f.ends_with(".new.tar.gz"))
+        })
 }
 
 pub fn cleanup_item(i: &CleanupItem) -> V {
@@ -290,12 +502,12 @@ pub fn parse_size(s: &str) -> Option<u64> {
 pub const REDIS_OLD_DIR: &str = "/www/server/redis";
 pub const REDIS_OLD_CONF: &str = "/www/server/redis/redis.conf";
 pub const REDIS_OLD_INITD: &str = "/etc/init.d/redis";
-pub const REDIS_STATE_DIR: &str = "/var/lib/cockpit/redis-migration";
+pub const REDIS_STATE_DIR: &str = "/var/lib/neximus/redis-migration";
 pub const REDIS_NEW_CONF: &str = "/etc/redis/cockpit.conf";
 pub const REDIS_UNIT_DROPIN: &str = "/etc/systemd/system/redis-server.service.d/cockpit.conf";
 pub const REDIS_KEYRING: &str = "/usr/share/keyrings/redis-archive-keyring.gpg";
 pub const REDIS_SOURCE: &str = "/etc/apt/sources.list.d/redis.list";
-pub const REDIS_PIN: &str = "/etc/apt/preferences.d/cockpit-redis";
+pub const REDIS_PIN: &str = "/etc/apt/preferences.d/neximus-redis";
 /// packages.redis.io signing key (Redis (Package Signing) <redis-packages@redis.io>)
 pub const REDIS_KEY_FINGERPRINT: &str = "54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C";
 pub const REDIS_KEY_URL: &str = "https://packages.redis.io/gpg";
@@ -534,30 +746,39 @@ mod tests {
     fn cleanup_paths() {
         for ok in [
             "/var/www/users/andi/sites/shop.before-restore-20261201-1200",
+            "/usr/local/bin/neximus.prev",
+            "/usr/local/bin/neximus-agent.prev",
             "/usr/local/bin/cockpit.prev",
             "/usr/local/bin/cockpit-agent.prev",
             "/root/cockpit-0.1.0-x86_64.prev",
             "/root/cockpit-deploy-20261205-103508",
             "/root/cockpit-0.1.0-x86_64.new.tar.gz",
-            "/var/lib/cockpit/cockpit.db.pre-20261205-103508",
+            "/root/neximus-0.2.0-x86_64.prev",
+            "/root/neximus-deploy-20261207-103508",
+            "/root/neximus-0.2.0-x86_64.new.tar.gz",
+            "/var/lib/neximus/cockpit.db.pre-20261205-103508",
             "/var/cache/nginx/fastcgi",
             "/var/cache/lsws/cockpit-shop",
-            "/var/lib/cockpit/backups/andi/site-shop-20260101.tar.zst",
+            "/var/lib/neximus/backups/andi/site-shop-20260101.tar.zst",
         ] {
             assert!(cleanup_path(ok).is_ok(), "{ok}");
         }
         for bad in [
             "/",
             "/var/www/users/andi/sites/shop",
+            "/usr/local/bin/neximus",
             "/usr/local/bin/cockpit",
+            "/usr/local/bin/neximus-agent",
+            "/root/neximus-admin-password.txt",
+            "/root/neximus-api.token",
             "/root/.ssh",
-            "/var/lib/cockpit/cockpit.db",
+            "/var/lib/neximus/cockpit.db",
             "/var/cache/nginx",
-            "/var/lib/cockpit/backups/full/20261205-111016",
-            "/var/lib/cockpit/backups/andi/../x",
+            "/var/lib/neximus/backups/full/20261205-111016",
+            "/var/lib/neximus/backups/andi/../x",
             "/var/www/users/../sites/a.before-restore-1",
             "relative/path",
-            "/var/lib/cockpit//cockpit.db.pre-1",
+            "/var/lib/neximus//cockpit.db.pre-1",
         ] {
             assert!(cleanup_path(bad).is_err(), "{bad}");
         }
@@ -604,6 +825,87 @@ mod tests {
         assert!(keyspace_ok(&before, &parse_keyspace("db0:keys=900")).is_err());
         assert!(keyspace_ok(&before, &parse_keyspace("db1:keys=10")).is_err());
         assert!(keyspace_ok(&BTreeMap::new(), &BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn blacklist_per_mechanism() {
+        let dnf: Vec<String> = crate::platform::DNF_CRITICAL_EXCLUDES.iter().map(|s| s.to_string()).collect();
+        assert!(blacklist_for(AutoUpdates::DnfAutomatic, &dnf).is_ok());
+        assert!(blacklist_for(AutoUpdates::Unattended, &bl()).is_ok());
+        // regexes are not dnf globs, and the reverse
+        assert!(blacklist_for(AutoUpdates::DnfAutomatic, &["^nginx".to_string()]).is_err());
+        assert!(blacklist_for(AutoUpdates::DnfAutomatic, &["nginx mariadb".to_string()]).is_err());
+        assert!(blacklist_for(AutoUpdates::DnfAutomatic, &["a,b".to_string()]).is_err());
+        assert!(blacklist_for(AutoUpdates::DnfAutomatic, &["*".to_string()]).is_err());
+        assert!(blacklist_for(AutoUpdates::NotifyOnly, &["^nginx".to_string(), "nginx*".to_string()]).is_ok());
+        // the generic test host is Debian
+        assert!(blacklist(&bl()).is_ok());
+        let deb = Platform::generic(Family::Debian);
+        assert_eq!(default_blacklist(&deb), bl());
+        assert_eq!(default_blacklist(&Platform::generic(Family::Rhel)), dnf);
+        assert!(default_blacklist(&Platform::generic(Family::Arch)).is_empty());
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob_match("docker-ce*", "docker-ce-cli"));
+        assert!(glob_match("containerd.io", "containerd.io"));
+        assert!(!glob_match("containerd.io", "containerd.iox"));
+        assert!(glob_match("MariaDB-*", "MariaDB-server"));
+        assert!(!glob_match("mariadb*", "MariaDB-server"));
+        assert!(glob_match("php8?-php-fpm", "php83-php-fpm"));
+        assert!(glob_match("php[78]*", "php74-php-cli"));
+        assert!(glob_match("php[0-9]*", "php84"));
+        assert!(!glob_match("php[0-6]*", "php84"));
+        let dnf: Vec<String> = crate::platform::DNF_CRITICAL_EXCLUDES.iter().map(|s| s.to_string()).collect();
+        for p in ["nginx", "nginx-module-njs", "postfix", "dovecot-pigeonhole", "rspamd", "valkey", "redis", "docker-ce-rootless-extras", "mariadb-server"] {
+            assert!(excluded(AutoUpdates::DnfAutomatic, &dnf, p), "{p}");
+        }
+        for p in ["openssl-libs", "glibc", "kernel-core"] {
+            assert!(!excluded(AutoUpdates::DnfAutomatic, &dnf, p), "{p}");
+        }
+        assert!(excluded(AutoUpdates::Unattended, &bl(), "nginx"));
+        assert!(!excluded(AutoUpdates::Unattended, &bl(), "libssl3"));
+    }
+
+    #[test]
+    fn automatic_conf_rocky9() {
+        let orig = "#  Comment\n[commands]\n#  What kind of upgrade to perform:\nupgrade_type = default\nrandom_sleep = 0\ndownload_updates = yes\napply_updates = no\nreboot = never\n\n[emitters]\nemit_via = stdio\n\n[base]\n# This section overrides dnf.conf\ndebuglevel = 1\n";
+        let dnf: Vec<String> = ["docker-ce*", "nginx*"].iter().map(|s| s.to_string()).collect();
+        let out = render_automatic(orig, true, &dnf);
+        assert!(out.starts_with(MANAGED_MARK));
+        assert!(out.contains("upgrade_type = security\n"));
+        assert!(out.contains("apply_updates = yes\n"));
+        assert!(out.contains("download_updates = yes\n"));
+        assert!(out.contains("reboot = never\n"));
+        assert!(out.contains("random_sleep = 0\n") && out.contains("emit_via = stdio\n") && out.contains("#  What kind"));
+        assert!(out.contains("debuglevel = 1\nexclude = docker-ce* nginx*\n"), "{out}");
+        let c = parse_automatic(&out);
+        assert_eq!(c, AutomaticConf { upgrade_type: "security".into(), download_updates: true, apply_updates: true, excludes: dnf.clone(), managed: true });
+        // idempotent, and switching off keeps the policy
+        assert_eq!(render_automatic(&out, true, &dnf), out);
+        let off = parse_automatic(&render_automatic(&out, false, &[]));
+        assert!(!off.apply_updates && off.excludes.is_empty() && off.upgrade_type == "security");
+        // EL8 (dnf 4.7) has no `reboot` option: not added
+        let el8 = "[commands]\nupgrade_type = default\napply_updates = no\n[emitters]\nemit_via = stdio\n";
+        let out8 = render_automatic(el8, true, &dnf);
+        assert!(!out8.contains("reboot"));
+        assert!(out8.contains("[base]\nexclude = docker-ce* nginx*\n"), "{out8}");
+        assert!(parse_automatic(&out8).apply_updates);
+        // the distribution file as shipped: nothing applied, not managed
+        let shipped = parse_automatic(orig);
+        assert!(!shipped.apply_updates && !shipped.managed && shipped.upgrade_type == "default");
+    }
+
+    #[test]
+    fn rotated_logs_rhel_dateext() {
+        assert!(is_rotated_log_on(Family::Rhel, "maillog-20261201"));
+        assert!(is_rotated_log_on(Family::Rhel, "secure-20261130"));
+        assert!(!is_rotated_log_on(Family::Rhel, "maillog"));
+        assert!(!is_rotated_log_on(Family::Rhel, "php-fpm-12345678"));
+        // Debian: unchanged
+        assert!(!is_rotated_log_on(Family::Debian, "maillog-20261201"));
+        assert!(is_rotated_log_on(Family::Debian, "syslog.1"));
     }
 
     #[test]

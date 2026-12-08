@@ -1,0 +1,7 @@
+id	name	type	email	ttl	refresh	retry	expire	minimum	serial	status
+1	example.com	master	admin@example.com	86400	10800	3600	604800	10800	1733700000	0
+2	shop.example.net	master	admin@example.com	3600	10800	3600	604800	10800	1733700000	0
+3	example.org	master	admin@example.com	86400	10800	3600	604800	10800	1733700000	0
+4	blog.example.com	master	admin@example.com	86400	10800	3600	604800	10800	1733700000	0
+5	static.example.com	master	admin@example.com	86400	10800	3600	604800	10800	1733700000	0
+6	other.example.net	slave	admin@example.com	86400	10800	3600	604800	10800	1733700000	0

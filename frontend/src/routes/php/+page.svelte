@@ -37,6 +37,15 @@
 		allAvailable.filter((a) => a.flavor === flavor && !versions.some((x) => x.version === a.version)).map((a) => a.version)
 	);
 	const pkgName = $derived(flavor === 'lsphp' ? 'lsphp' : 'php');
+	// the host's PHP layout (agent): 'sury' (Debian/Ubuntu), 'remi_scl' (RHEL family), 'arch' (php + php-legacy)
+	type Layout = { layout?: 'sury' | 'remi_scl' | 'arch' | null; slots?: { id: string; version: string; installed: boolean }[] | null };
+	const layout = $derived((ov as (PhpOverview & Layout) | null)?.layout ?? 'sury');
+	const sharedCli = $derived(layout === 'remi_scl' || layout === 'arch');
+	/** Arch: the package that carries a version (php / php-legacy) */
+	const archPackage = (v: string) => {
+		const s = ((ov as (PhpOverview & Layout) | null)?.slots ?? []).find((x) => x.version === v);
+		return layout === 'arch' && s ? (s.id === 'legacy' ? 'php-legacy' : 'php') : null;
+	};
 	const pkgOf = (v: string) => packages.find((p) => p.component.name === pkgName && p.component.version === v);
 	const label = (v: string) => (flavor === 'lsphp' ? `LSPHP ${v}` : `PHP ${v}`);
 
@@ -78,7 +87,10 @@
 		}
 		const typed = await dialogs.prompt({
 			title: t('Uninstall {name}?', { name: lbl }),
-			label: t('apt remove keeps data and configuration. Type "{label}" to confirm.', { label: lbl }),
+			label:
+				layout === 'sury'
+					? t('apt remove keeps data and configuration. Type "{label}" to confirm.', { label: lbl })
+					: t('The package manager removes the packages and keeps data and configuration. Type "{label}" to confirm.', { label: lbl }),
 			placeholder: lbl,
 			confirm: t('Uninstall')
 		});
@@ -101,12 +113,16 @@
 		{#if notInstalled.length}
 			<select class="select w-32" bind:value={newVersion} disabled={session.readOnly}>
 				<option value="">{t('Version…')}</option>
-				{#each notInstalled as v (v)}<option value={v}>{label(v)}</option>{/each}
+				{#each notInstalled as v (v)}<option value={v}>{label(v)}{archPackage(v) ? ` (${archPackage(v)})` : ''}</option>{/each}
 			</select>
 			<button class="btn btn-primary" disabled={!newVersion || session.readOnly} onclick={installVersion}><PackagePlus size={15} /> {t('Install version')}</button>
 		{/if}
 	{/snippet}
 </PageHeader>
+
+{#if ov && layout === 'arch' && flavor === 'fpm'}
+	<p class="mb-3 text-xs muted">{t('Arch Linux ships two PHP builds: php (current) and php-legacy. Their versions follow the Arch repositories; a system upgrade can move a site to a newer PHP.')}</p>
+{/if}
 
 {#if ov && hasLsphp}
 	<div class="mtabs mb-3 w-fit">
@@ -130,7 +146,7 @@
 				onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && pick(v.version)}
 			>
 				<div class="flex items-center justify-between">
-					<span class="mono text-lg font-semibold">{label(v.version)}</span>
+					<span class="mono text-lg font-semibold">{label(v.version)}{#if archPackage(v.version)}<span class="ml-1.5 pill pill-zinc align-middle text-[10px] font-normal">{archPackage(v.version)}</span>{/if}</span>
 					<span class="flex items-center gap-1.5 text-xs {v.fpm_running ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}">
 						<span class="h-1.5 w-1.5 rounded-full {v.fpm_running ? 'bg-emerald-500' : 'bg-red-500'}"></span>{flavor === 'lsphp' ? (v.fpm_running ? t('ready') : t('not ready')) : v.fpm_running ? t('FPM running') : t('FPM stopped')}
 					</span>
@@ -164,11 +180,11 @@
 			</div>
 			{#key `${flavor}:${selected}`}
 				{#if sub === 'settings'}
-					<PhpIniForm version={selected} {flavor} />
+					<PhpIniForm version={selected} {flavor} {sharedCli} />
 				{:else if sub === 'raw'}
-					<PhpRawEditor version={selected} {flavor} />
+					<PhpRawEditor version={selected} {flavor} {sharedCli} />
 				{:else}
-					<PhpExtensions version={selected} {flavor} />
+					<PhpExtensions version={selected} {flavor} {sharedCli} />
 				{/if}
 			{/key}
 		</div>

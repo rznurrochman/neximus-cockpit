@@ -1,0 +1,4 @@
+id	host	port	type
+1	localhost	3306	mysql
+2	db.example.net	3306	mysql
+3	localhost	5432	postgresql

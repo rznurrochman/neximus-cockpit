@@ -1,4 +1,4 @@
-//! `cockpit-webmail import-roundcube --config <config.inc.php>`: identities and contacts from a Roundcube database.
+//! `neximus-webmail import-roundcube --config <config.inc.php>`: identities and contacts from a Roundcube database.
 use crate::routes::contacts_import;
 use crate::sanitize;
 use crate::vcard;
@@ -70,10 +70,11 @@ pub async fn import(config_php: &Path, state_dir: &Path) -> anyhow::Result<serde
         anyhow::bail!("unexpected db_prefix");
     }
     let mut opts = MySqlConnectOptions::new().username(&dsn.user).password(&dsn.pass).database(&dsn.db);
-    let default_sock = Path::new("/run/mysqld/mysqld.sock");
+    // MariaDB's socket: Debian/Ubuntu and Arch, then RHEL's MariaDB RPMs
+    let default_sock = ["/run/mysqld/mysqld.sock", "/var/lib/mysql/mysql.sock"].into_iter().map(Path::new).find(|p| p.exists());
     opts = match (&dsn.socket, dsn.host.as_str()) {
         (Some(s), _) => opts.socket(s),
-        (None, "localhost") if default_sock.exists() => opts.socket(default_sock),
+        (None, "localhost") if default_sock.is_some() => opts.socket(default_sock.unwrap_or(Path::new(""))),
         (None, h) => opts.host(h).port(dsn.port.unwrap_or(3306)),
     };
     let mut my = opts.disable_statement_logging().connect().await?;

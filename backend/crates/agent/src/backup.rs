@@ -1,4 +1,4 @@
-//! Archives of an owner's files into /var/lib/cockpit/backups/<owner>/ (readable by the API through the cockpit
+//! Archives of an owner's files into /var/lib/neximus/backups/<owner>/ (readable by the API through the neximus
 //! group) and restores. Both run as the tenant: tar archives to stdout into a file root opened (so a tenant that
 //! swaps `sites` for a symlink to /etc only gets what it could read anyway), and restores read the archive from
 //! stdin, so a planted symlink cannot steer root's reads or writes (docs/SECURITY.md).
@@ -120,5 +120,7 @@ pub async fn restore(owner: &str, file: &str, dest: &str, log: &Log) -> R<Value>
     if code != 0 {
         return Err(format!("tar failed (exit {code})."));
     }
+    // SELinux hosts: the restored tree gets the labels of where it now lives (no-op elsewhere)
+    crate::selinux::relabel(&dst).await;
     Ok(json!({ "restored": file, "dest": sc.display(&dst) }))
 }

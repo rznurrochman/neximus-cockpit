@@ -1,4 +1,4 @@
-//! Neximus Cockpit web API: `cockpit serve` (runs as the `cockpit` user), plus admin commands for the installer
+//! Neximus Cockpit web API: `neximus serve` (runs as the `neximus` user), plus admin commands for the installer
 //! and the aaPanel migration.
 mod access;
 mod agent;
@@ -29,7 +29,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "cockpit", version, about = "Neximus Cockpit web hosting panel")]
+#[command(name = "neximus", version, about = "Neximus Cockpit web hosting panel")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -120,10 +120,28 @@ enum RedisAction {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
     let cli = Cli::parse();
+    // the distribution decides service, package and path names (proto/src/platform.rs)
+    state::init_platform();
     let cfg = state::Config::from_env();
     let state = build_state(cfg).await?;
     match cli.cmd {
-        Cmd::Serve => routes::serve(state).await,
+        Cmd::Serve => {
+            // the agent's platform answer adds the probed facts (SELinux, systemd, PHP builds); it may start later
+            let s = state.clone();
+            tokio::spawn(async move {
+                for _ in 0..20 {
+                    if s.refresh_platform().await {
+                        // once per server: cron files written before the no-new-privileges change get it now
+                        routes::cron::resync_once(&s).await;
+                        // security review M2: tenants' mail domains for DKIM signing of local mail, sender checks
+                        routes::mail::sync_sender_policy(&s).await;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+            });
+            routes::serve(state).await
+        }
         Cmd::Admin { allow_ip_reset: true, .. } => {
             login_security::reset_allowlist(&state.db).await?;
             println!("The panel IP allowlist is switched off.");
@@ -253,10 +271,10 @@ mod cli_tests {
 
     #[test]
     fn admin_allow_ip_reset_needs_no_username() {
-        let c = Cli::try_parse_from(["cockpit", "admin", "--allow-ip-reset"]).unwrap();
+        let c = Cli::try_parse_from(["neximus", "admin", "--allow-ip-reset"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Admin { allow_ip_reset: true, username: None, .. }));
-        assert!(Cli::try_parse_from(["cockpit", "admin"]).is_err(), "--username is still required otherwise");
-        let c = Cli::try_parse_from(["cockpit", "admin", "--username", "andi"]).unwrap();
+        assert!(Cli::try_parse_from(["neximus", "admin"]).is_err(), "--username is still required otherwise");
+        let c = Cli::try_parse_from(["neximus", "admin", "--username", "andi"]).unwrap();
         assert!(matches!(c.cmd, Cmd::Admin { allow_ip_reset: false, .. }));
     }
 }

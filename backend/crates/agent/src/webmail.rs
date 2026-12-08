@@ -1,4 +1,4 @@
-//! Webmail (phase 6, docs/WEBMAIL.md): the cockpit-webmail service's status, ManageSieve on the loopback for its
+//! Webmail (phase 6, docs/WEBMAIL.md): the neximus-webmail service's status, ManageSieve on the loopback for its
 //! filters, and the Roundcube import. The mail server is never restarted: dovecot is only reloaded, after
 //! `doveconf -n` accepted the configuration, and every change is rolled back when anything fails.
 use crate::cmd::{cmd, is_active};
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-pub const BIN: &str = "/usr/local/bin/cockpit-webmail";
-pub const UNIT: &str = "cockpit-webmail";
+pub const BIN: &str = "/usr/local/bin/neximus-webmail";
+pub const UNIT: &str = cockpit_proto::paths::WEBMAIL_UNIT;
 pub const SIEVE_DROPIN: &str = "/etc/dovecot/conf.d/95-cockpit-managesieve.conf";
 const PKG_CONF: &str = "/etc/dovecot/conf.d/20-managesieve.conf";
 const SIEVE_PORT: u16 = 4190;
@@ -20,15 +20,27 @@ static LOCK: Mutex<()> = Mutex::const_new(());
 
 /// The drop-in: the ManageSieve listener on the loopback only (the package's own file may define it on every
 /// address; dovecot merges sections of the same name, the later file wins). `add_protocol`: also enable it.
-pub fn sieve_dropin(add_protocol: bool) -> String {
+/// `dovecot24`: Dovecot 2.4 syntax (`protocols { sieve = yes }`, the listener's address is `listen`).
+pub fn sieve_dropin(add_protocol: bool, dovecot24: bool) -> String {
     let mut s = String::from("# Managed by Neximus Cockpit: ManageSieve for the webmail, loopback only.\n");
     if add_protocol {
-        s.push_str("protocols = $protocols sieve\n");
+        s.push_str(if dovecot24 { "protocols {\n  sieve = yes\n}\n" } else { "protocols = $protocols sieve\n" });
     }
+    let addr = if dovecot24 { "listen" } else { "address" };
     s.push_str(&format!(
-        "service managesieve-login {{\n  inet_listener sieve {{\n    address = 127.0.0.1\n    port = {SIEVE_PORT}\n  }}\n}}\n"
+        "service managesieve-login {{\n  inet_listener sieve {{\n    {addr} = 127.0.0.1\n    port = {SIEVE_PORT}\n  }}\n}}\n"
     ));
     s
+}
+
+/// The package that brings ManageSieve: Debian `dovecot-managesieved`, RHEL `dovecot-pigeonhole`, Arch `pigeonhole`.
+pub fn managesieve_package(family: cockpit_proto::platform::Family) -> &'static str {
+    use cockpit_proto::platform::Family;
+    match family {
+        Family::Debian => "dovecot-managesieved",
+        Family::Rhel => "dovecot-pigeonhole",
+        Family::Arch => "pigeonhole",
+    }
 }
 
 /// `ss -ltnH` lines → local addresses listening on `port`.
@@ -50,14 +62,6 @@ async fn sieve_listeners() -> Vec<String> {
     listeners(&out, SIEVE_PORT)
 }
 
-async fn pkg_installed(name: &str) -> bool {
-    cmd("dpkg-query")
-        .args(["-W", "-f", "${db:Status-Abbrev}", name])
-        .output()
-        .await
-        .map(|o| o.ok() && o.stdout.starts_with("ii"))
-        .unwrap_or(false)
-}
 
 async fn protocols() -> R<String> {
     cmd("doveconf").args(["-h", "protocols"]).ok().await.map(|s| s.trim().to_string())
@@ -84,17 +88,19 @@ pub async fn managesieve(restart: bool, log: &Log) -> R<Value> {
     }
     // the mail server must be healthy before we touch anything
     cmd("doveconf").arg("-n").ok().await.map_err(|e| format!("Dovecot's current configuration has errors; nothing was changed: {e}"))?;
-    if !pkg_installed("dovecot-managesieved").await {
-        log.line("Installing dovecot-managesieved (the mail services are not restarted)");
-        let _apt = crate::services::APT.lock().await;
-        let _hold = crate::services::HoldServices::on(true);
-        if let Err(e) = crate::services::apt_pub(&["update"]).stream_ok(log).await {
-            log.line(format!("apt update: {e} (continuing with the current package lists)"));
+    let package = managesieve_package(sys::platform().family);
+    if crate::pkg::installed(package).await.is_none() {
+        log.line(format!("Installing {package} (the mail services are not restarted)"));
+        let _lock = crate::pkg::LOCK.lock().await;
+        let _hold = crate::pkg::hold_services(true);
+        if let Err(e) = crate::pkg::refresh_locked(log).await {
+            log.line(format!("package list refresh: {e} (continuing with the current package lists)"));
         }
-        crate::services::apt_pub(&["install", "dovecot-managesieved"]).stream_ok(log).await?;
+        crate::pkg::install_locked(&[package], log).await?;
     } else {
-        log.line("dovecot-managesieved is installed");
+        log.line(format!("{package} is installed"));
     }
+    let v24 = crate::mail::dovecot24().await;
     // the package's file alone must not break dovecot (it is read at the next reload/restart)
     if let Err(e) = cmd("doveconf").arg("-n").ok().await {
         if Path::new(PKG_CONF).exists() {
@@ -108,7 +114,7 @@ pub async fn managesieve(restart: bool, log: &Log) -> R<Value> {
     // without our file: is sieve already among the protocols (the package's 20-managesieve.conf)?
     let _ = fsx::remove_if_exists(Path::new(SIEVE_DROPIN));
     let has_sieve = protocols().await.map(|p| p.split_whitespace().any(|x| x == "sieve")).unwrap_or(false);
-    fsx::write_atomic(Path::new(SIEVE_DROPIN), sieve_dropin(!has_sieve).as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
+    fsx::write_atomic(Path::new(SIEVE_DROPIN), sieve_dropin(!has_sieve, v24).as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
     if let Err(e) = cmd("doveconf").arg("-n").ok().await {
         restore(&old, false).await;
         return Err(format!("doveconf refused the ManageSieve settings (restored): {e}"));
@@ -312,14 +318,14 @@ pub async fn import_roundcube(config: &str) -> R<Value> {
         return Err("That is not a Roundcube configuration inside a site folder.".into());
     }
     if !Path::new(BIN).exists() {
-        return Err("cockpit-webmail is not installed.".into());
+        return Err("neximus-webmail is not installed.".into());
     }
     let out = cmd(BIN).arg("import-roundcube").arg("--config").arg(&real).timeout(300).output().await?;
     if !out.ok() {
         return Err(format!("The import failed: {}", out.message()));
     }
     let line = out.stdout.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
-    serde_json::from_str(line).map_err(|_| format!("Unexpected answer from cockpit-webmail: {}", out.message()))
+    serde_json::from_str(line).map_err(|_| format!("Unexpected answer from neximus-webmail: {}", out.message()))
 }
 
 #[cfg(test)]
@@ -336,10 +342,27 @@ mod tests {
 
     #[test]
     fn dropin() {
-        let d = sieve_dropin(true);
+        let d = sieve_dropin(true, false);
         assert!(d.contains("protocols = $protocols sieve"));
         assert!(d.contains("address = 127.0.0.1"));
-        assert!(!sieve_dropin(false).contains("protocols"));
+        assert!(!sieve_dropin(false, false).contains("protocols"));
+        // Debian: byte-for-byte the drop-in written before the port
+        assert_eq!(
+            sieve_dropin(true, false),
+            "# Managed by Neximus Cockpit: ManageSieve for the webmail, loopback only.\nprotocols = $protocols sieve\nservice managesieve-login {\n  inet_listener sieve {\n    address = 127.0.0.1\n    port = 4190\n  }\n}\n"
+        );
+        // Dovecot 2.4 (Arch)
+        let d = sieve_dropin(true, true);
+        assert!(d.contains("protocols {\n  sieve = yes\n}\n") && d.contains("    listen = 127.0.0.1\n") && !d.contains("address") && !d.contains("$protocols"));
+        assert!(!sieve_dropin(false, true).contains("protocols"));
+    }
+
+    #[test]
+    fn managesieve_packages() {
+        use cockpit_proto::platform::Family;
+        assert_eq!(managesieve_package(Family::Debian), "dovecot-managesieved");
+        assert_eq!(managesieve_package(Family::Rhel), "dovecot-pigeonhole");
+        assert_eq!(managesieve_package(Family::Arch), "pigeonhole");
     }
 
     #[test]

@@ -6,13 +6,13 @@ mailbox password.
 
 ## Process & files
 
-- Crate `backend/crates/webmail`, binary **`cockpit-webmail`** (does NOT depend on `cockpit-proto`). Runs as system user
-  `cockpit-webmail` (no shell, no home), unit `packaging/systemd/cockpit-webmail.service` (ProtectSystem=strict,
-  StateDirectory=cockpit-webmail, NoNewPrivileges, PrivateTmp, RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX,
+- Crate `backend/crates/webmail`, binary **`neximus-webmail`** (does NOT depend on `cockpit-proto`). Runs as system user
+  `neximus-webmail` (no shell, no home), unit `packaging/systemd/neximus-webmail.service` (ProtectSystem=strict,
+  StateDirectory=neximus-webmail, NoNewPrivileges, PrivateTmp, RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX,
   MemoryMax=512M).
 - Listens **127.0.0.1:7810** (nginx vhosts `webmail.<domain>` proxy to it). Serves the SPA (`webmail/` SvelteKit app,
   embedded with rust-embed from `webmail/build`) at `/` and the JSON API at `/api/`.
-- Config `/etc/cockpit/webmail.toml` (all optional, defaults shown):
+- Config `/etc/neximus/webmail.toml` (all optional, defaults shown):
   ```toml
   listen = "127.0.0.1:7810"
   imap = "127.0.0.1:993"          # implicit TLS; certificate not verified for loopback only
@@ -22,15 +22,15 @@ mailbox password.
   session_idle_minutes = 120
   remember_days = 14
   ```
-- State `/var/lib/cockpit-webmail/webmail.db` (SQLite, migrations embedded): sessions, settings, identities, contacts,
-  contact groups, collected addresses, totp, login throttle. Server key `/var/lib/cockpit-webmail/server.key` (32 random
+- State `/var/lib/neximus-webmail/webmail.db` (SQLite, migrations embedded): sessions, settings, identities, contacts,
+  contact groups, collected addresses, totp, login throttle. Server key `/var/lib/neximus-webmail/server.key` (32 random
   bytes, 0600, created on first start) encrypts TOTP secrets.
 - Logs to journald. Failed logins log exactly `webmail auth failed user=<email> ip=<ip>` (fail2ban filter
-  `packaging/fail2ban/cockpit-webmail.conf`, jail enabled by the panel's Fail2ban page when fail2ban is installed).
-- CLI: `cockpit-webmail serve` (default) · `cockpit-webmail import-roundcube --config <path to config.inc.php>`
+  `packaging/fail2ban/neximus-webmail.conf`, jail enabled by the panel's Fail2ban page when fail2ban is installed).
+- CLI: `neximus-webmail serve` (default) · `neximus-webmail import-roundcube --config <path to config.inc.php>`
   (run as root by the agent: reads db_dsnw, imports identities (name, reply-to, signature html) and contacts (vCard)
   per username into webmail.db, prints JSON `{users, identities, contacts}`, then chowns the DB back) ·
-  `cockpit-webmail check` (prints JSON `{imap_ok, smtp_ok, sieve_ok, version}` for the panel).
+  `neximus-webmail check` (prints JSON `{imap_ok, smtp_ok, sieve_ok, version}` for the panel).
 
 ## Security
 
@@ -108,7 +108,7 @@ type FilterRule = { id: string; name: string; enabled: boolean; match: 'all'|'an
   actions: {type: 'move'|'copy'|'mark_read'|'flag'|'forward'|'redirect_copy'|'discard'|'reject'|'stop', value?: string}[] };
 ```
 
-Filters + vacation are compiled into one Sieve script `cockpit-webmail` (rules as JSON in a leading comment so they round
+Filters + vacation are compiled into one Sieve script `cockpit-webmail` (a name stored in every mailbox, so it kept its 0.1 name; rules as JSON in a leading comment so they round
 trip), uploaded with PUTSCRIPT/CHECKSCRIPT and activated. If another script is active, the UI shows it read-only and asks
 before replacing. Undo send: the SPA delays the `/send` call client-side.
 
@@ -136,13 +136,13 @@ single column with back navigation, bottom compose FAB. Light + dark. Desktop no
 - `POST /api/mail/webmail/managesieve` → `{job_id}`: apt install dovecot-managesieved (mail services protected by the
   policy-rc.d guard), write `/etc/dovecot/conf.d/95-cockpit-managesieve.conf` (protocols += sieve, listener 127.0.0.1:4190
   only), `doveconf -n` must pass, then `systemctl reload dovecot`; any failure → remove the drop-in and reload again.
-- `POST /api/mail/webmail/import-roundcube` → `{job_id}` (agent runs `cockpit-webmail import-roundcube --config …`).
+- `POST /api/mail/webmail/import-roundcube` → `{job_id}` (agent runs `neximus-webmail import-roundcube --config …`).
 - Mail page shows a "Webmail" card + "Open webmail" link per mailbox domain; the Roundcube website can then be deleted by
   the user from Websites (normal delete).
 
 **As implemented** (`api/src/routes/webmail_admin.rs`, agent `webmail.rs` + `web.rs`):
 - Certificate name `wm-<mail domain with dashes>` (e.g. `wm-example-com`), stored in `certificates` (renewed with
-  the others). nginx file `/etc/nginx/cockpit/http/30-webmail-<host with dashes>.conf`; the login rate-limit zone lives in
+  the others). nginx file `/etc/nginx/neximus/http/30-webmail-<host with dashes>.conf`; the login rate-limit zone lives in
   `http/29-webmail-zone.conf` (10 r/min, burst 5 on `POST /api/login`). Before the certificate exists the host answers
   ACME only and 503 for everything else (no password over plain HTTP). `client_max_body_size 30m`.
 - When a website is replaced: the certificate is issued first (the old site still answers the ACME challenge), then the
@@ -180,7 +180,7 @@ single column with back navigation, bottom compose FAB. Light + dark. Desktop no
 - Attachments: images and PDFs are previewed with `?inline=1` (image tag / iframe on the same origin) — serve other types
   only as `attachment`. Client-side upload limit is 25 MB in total per message (server enforces `max_upload_mb`).
 - Dev: `npm run dev` serves a fake mailbox (`mock/plugin.ts`, dev only; any address + password `demo`, TOTP `123456`);
-  `WEBMAIL_API=http://127.0.0.1:7810 npm run dev` proxies to a real `cockpit-webmail`. `npm run smoke` (env `PLAYWRIGHT`,
+  `WEBMAIL_API=http://127.0.0.1:7810 npm run dev` proxies to a real `neximus-webmail`. `npm run smoke` (env `PLAYWRIGHT`,
   `URL`, `SHOTS`) runs the desktop/phone smoke test.
 
 ## Server implementation notes
@@ -208,7 +208,7 @@ single column with back navigation, bottom compose FAB. Light + dark. Desktop no
 - Contacts import answers `{imported, skipped}`; duplicates (same name and addresses) are skipped.
 - `import-roundcube` imports only identities whose address equals the Roundcube username (others are counted in
   `skipped`); output `{users, identities, contacts, skipped}`.
-- The unit reads `/etc/cockpit/webmail.toml` through `LoadCredential=` (the directory is not readable by the service
+- The unit reads `/etc/neximus/webmail.toml` through `LoadCredential=` (the directory is not readable by the service
   user). `imap_tls = false` exists for tests (plain IMAP is refused unless the server is a loopback address).
 - `scripts/install.sh --only-webmail` installs/updates just the service (user, binary, default config, unit, fail2ban
   filter) and checks that `/api/session` answers 401.

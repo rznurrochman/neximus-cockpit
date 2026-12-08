@@ -2,7 +2,8 @@
 	// Disaster recovery: how to rebuild this server on a fresh VPS from an off-site destination with
 	// scripts/restore-server.sh. The commands never contain secrets: keys and the passphrase are placeholders.
 	import { t } from '#lib/i18n.svelte.ts';
-	import type { FullBackupConfig, BackupDestination } from '#lib/types.ts';
+	import { platformInfo } from '#lib/api.ts';
+	import type { FullBackupConfig, BackupDestination, PlatformFamily } from '#lib/types.ts';
 	import CopyButton from '../CopyButton.svelte';
 	import { LifeBuoy, TriangleAlert } from '@lucide/svelte';
 
@@ -12,9 +13,20 @@
 	let pick = $state<string>('');
 	const dest = $derived<BackupDestination | null>(dests.find((d) => String(d.id) === pick) ?? dests[0] ?? null);
 
+	// a set is restored onto a server of the same family (scripts/restore-server.sh refuses another one)
+	let family = $state<PlatformFamily>('debian');
+	platformInfo()
+		.then((p) => (family = p.family))
+		.catch(() => {});
+	const FAMILY_SYSTEMS: Record<PlatformFamily, string> = {
+		debian: 'Ubuntu 22.04 / 24.04',
+		rhel: 'Rocky Linux / AlmaLinux / RHEL 8-10, CentOS Stream 9/10',
+		arch: 'Arch Linux'
+	};
+
 	const q = (s: string) => (/^[A-Za-z0-9_./:@=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 	const command = $derived.by(() => {
-		const lines = ['# on the new server (Ubuntu 22.04 / 24.04), as root, inside the unpacked Cockpit release'];
+		const lines = [`# on the new server (${FAMILY_SYSTEMS[family]}), as root, inside the unpacked Cockpit release`];
 		if (dest?.kind === 's3' && dest.s3) {
 			lines.push("export S3_ACCESS_KEY='<ACCESS_KEY_ID>' S3_SECRET_KEY='<SECRET_ACCESS_KEY>'");
 			lines.push('./scripts/restore-server.sh --from s3 \\', `  --endpoint ${q(dest.s3.endpoint)} \\`, `  --bucket ${q(dest.s3.bucket)} \\`);
@@ -43,6 +55,11 @@
 				<li>{t('Point DNS to the new server when the report is clean.')}</li>
 			</ol>
 			<p class="muted">{t('Add --list to see the sets on the destination, --dry-run to see what would happen, or --only sites,databases to restore part of it (config, databases, sites, mail, docker). The firewall is only restored with --with-firewall. The script refuses to run on a server that already runs Cockpit unless --force is given.')}</p>
+			{#if family === 'debian'}
+				<p class="muted">{t('The new server must run Ubuntu or Debian like this one: a set of another distribution family is refused (only --only databases,docker moves across).')}</p>
+			{:else}
+				<p class="muted">{t('The new server must run the same distribution family as this one ({systems}): a set of another family is refused (only --only databases,docker moves across). The script also reinstalls this server\'s own packages from the list in the set; --without-packages skips that.', { systems: FAMILY_SYSTEMS[family] })}</p>
+			{/if}
 		</div>
 	</div>
 	{#if dests.length > 1}
@@ -59,5 +76,5 @@
 		<pre class="mono overflow-x-auto rounded-md bg-zinc-950 p-3 pr-10 text-[12px] text-zinc-200">{command}</pre>
 		<div class="absolute top-2 right-2"><CopyButton text={command} /></div>
 	</div>
-	<p class="hint">{t('Placeholders in <…> are yours to fill in; secrets are never shown here.')}{#if config.encryption} {t('Keep the encryption passphrase at hand.')}{/if}{#if dest?.kind === 'sftp'} {t('SFTP needs the private key of this server (/var/lib/cockpit/backup-ssh/id_ed25519): keep a copy of it outside the server too.')}{/if}</p>
+	<p class="hint">{t('Placeholders in <…> are yours to fill in; secrets are never shown here.')}{#if config.encryption} {t('Keep the encryption passphrase at hand.')}{/if}{#if dest?.kind === 'sftp'} {t('SFTP needs the private key of this server (/var/lib/neximus/backup-ssh/id_ed25519): keep a copy of it outside the server too.')}{/if}</p>
 </div>

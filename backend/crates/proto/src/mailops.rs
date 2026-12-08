@@ -385,16 +385,47 @@ impl ImportSource {
     }
 }
 
+/// What differs between hosts in the temporary imapc config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImapcHost<'a> {
+    /// hashed CA folder (Debian, Arch: /etc/ssl/certs); None = use `ca_file` (RHEL: no hashed folder)
+    pub ca_dir: Option<&'a str>,
+    /// CA bundle file (`Platform::ca_bundle`)
+    pub ca_file: &'a str,
+    /// Dovecot 2.4 settings syntax (Arch): `dovecot_config_version` first, no `imapc_ssl_verify` (it is
+    /// `ssl_client_require_valid_cert`), no `imapc_features` (fetch-headers and the size are 2.4's defaults)
+    pub dovecot24: bool,
+}
+
+impl ImapcHost<'static> {
+    /// Debian with Dovecot 2.3 (the layout before the port).
+    pub const DEBIAN: ImapcHost<'static> = ImapcHost { ca_dir: Some("/etc/ssl/certs"), ca_file: "/etc/ssl/certs/ca-certificates.crt", dovecot24: false };
+}
+
 /// The temporary doveadm config: the main dovecot config + imapc settings; user and password are read from files
-/// (`setting = <file`), so no quoting issue and nothing on a command line.
-pub fn imapc_config(main_conf: &str, src: &ImportSource, user_file: &str, pass_file: &str) -> String {
+/// (`setting = <file`, both Dovecot 2.3 and 2.4), so no quoting issue and nothing on a command line.
+pub fn imapc_config(main_conf: &str, src: &ImportSource, user_file: &str, pass_file: &str, host: &ImapcHost) -> String {
     let ssl = match src.security {
         ImapSecurity::Ssl => "imaps",
         ImapSecurity::Starttls => "starttls",
     };
+    let ca = match host.ca_dir {
+        Some(d) => format!("ssl_client_ca_dir = {d}\n"),
+        None => format!("ssl_client_ca_file = {}\n", host.ca_file),
+    };
+    if host.dovecot24 {
+        // 2.4: the first setting of the file must be dovecot_config_version (the included file repeats it)
+        return format!(
+            "# Neximus Cockpit: temporary config of one mailbox import (deleted afterwards)\ndovecot_config_version = 2.4.0\n!include {main_conf}\n\
+imapc_host = {h}\nimapc_port = {port}\nimapc_ssl = {ssl}\nssl_client_require_valid_cert = yes\n{ca}\
+imapc_user = <{user_file}\nimapc_password = <{pass_file}\nmail_prefetch_count = 20\n",
+            h = src.host,
+            port = src.port,
+        );
+    }
     format!(
         "# Neximus Cockpit: temporary config of one mailbox import (deleted afterwards)\n!include {main_conf}\n\
-imapc_host = {host}\nimapc_port = {port}\nimapc_ssl = {ssl}\nimapc_ssl_verify = yes\nssl_client_ca_dir = /etc/ssl/certs\n\
+imapc_host = {host}\nimapc_port = {port}\nimapc_ssl = {ssl}\nimapc_ssl_verify = yes\n{ca}\
 imapc_user = <{user_file}\nimapc_password = <{pass_file}\nimapc_features = rfc822.size fetch-headers\nmail_prefetch_count = 20\n",
         host = src.host,
         port = src.port,
@@ -516,11 +547,29 @@ not json
     fn import_config() {
         let src = ImportSource { host: "imap.gmail.com".into(), port: 993, security: ImapSecurity::Ssl, username: "u@gmail.com".into(), password: "p\"a ss".into() };
         assert!(src.check().is_ok());
-        let c = imapc_config("/etc/dovecot/dovecot.conf", &src, "/run/x/user", "/run/x/pass");
+        let c = imapc_config("/etc/dovecot/dovecot.conf", &src, "/run/x/user", "/run/x/pass", &ImapcHost::DEBIAN);
         assert!(c.contains("!include /etc/dovecot/dovecot.conf"));
         assert!(c.contains("imapc_ssl = imaps"));
         assert!(c.contains("imapc_password = </run/x/pass"));
         assert!(!c.contains("p\"a ss"));
+        // Debian: exactly the file written before the port
+        assert_eq!(
+            c,
+            "# Neximus Cockpit: temporary config of one mailbox import (deleted afterwards)\n!include /etc/dovecot/dovecot.conf\nimapc_host = imap.gmail.com\nimapc_port = 993\nimapc_ssl = imaps\nimapc_ssl_verify = yes\nssl_client_ca_dir = /etc/ssl/certs\nimapc_user = </run/x/user\nimapc_password = </run/x/pass\nimapc_features = rfc822.size fetch-headers\nmail_prefetch_count = 20\n"
+        );
+        // RHEL (2.3): the CA bundle file, no hashed folder
+        let rh = ImapcHost { ca_dir: None, ca_file: "/etc/pki/tls/certs/ca-bundle.crt", dovecot24: false };
+        let c = imapc_config("/etc/dovecot/dovecot.conf", &src, "/run/x/user", "/run/x/pass", &rh);
+        assert!(c.contains("ssl_client_ca_file = /etc/pki/tls/certs/ca-bundle.crt\n") && !c.contains("ca_dir"));
+        assert!(c.contains("imapc_ssl_verify = yes"));
+        // Arch (2.4): version first, 2.4 names, no imapc_features
+        let ar = ImapcHost { ca_dir: Some("/etc/ssl/certs"), ca_file: "/etc/ssl/certs/ca-certificates.crt", dovecot24: true };
+        let c = imapc_config("/etc/dovecot/dovecot.conf", &src, "/run/x/user", "/run/x/pass", &ar);
+        let first = c.lines().find(|l| !l.starts_with('#')).unwrap();
+        assert_eq!(first, "dovecot_config_version = 2.4.0");
+        assert!(c.contains("ssl_client_require_valid_cert = yes") && c.contains("ssl_client_ca_dir = /etc/ssl/certs"));
+        assert!(!c.contains("imapc_ssl_verify") && !c.contains("imapc_features"));
+        assert!(c.contains("imapc_user = </run/x/user") && c.contains("imapc_ssl = imaps"));
         assert!(ImportSource { host: "bad host".into(), ..src.clone() }.check().is_err());
         assert!(ImportSource { password: "a\nb".into(), ..src.clone() }.check().is_err());
         assert_eq!(parse_mailbox_messages("INBOX messages=12\nSent messages=3\nJunk messages=0\n"), 15);

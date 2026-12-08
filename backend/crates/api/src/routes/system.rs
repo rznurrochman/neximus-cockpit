@@ -18,6 +18,7 @@ pub mod packages;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/system/info", get(info))
+        .route("/api/system/platform", get(platform))
         .route("/api/system/stats", get(stats))
         .route("/api/ws/stats", get(stats_ws))
         .route("/api/dashboard", get(dashboard))
@@ -30,7 +31,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/jobs/{id}", get(job))
 }
 
-/// Services shown on the dashboard / services page.
+/// Services shown on the dashboard / services page: logical names (platform.rs), the agent maps them to this host's
+/// units. The firewall's label names its backend (`service_label`).
 pub const SERVICES: &[(&str, &str)] = &[
     ("nginx", "Nginx"),
     ("mariadb", "MariaDB"),
@@ -38,7 +40,7 @@ pub const SERVICES: &[(&str, &str)] = &[
     ("pure-ftpd", "Pure-FTPd"),
     ("docker", "Docker"),
     ("cron", "Cron"),
-    ("ufw", "Firewall (ufw)"),
+    ("firewall", "Firewall"),
     ("postfix", "Postfix (mail)"),
     ("dovecot", "Dovecot (mail)"),
     ("rspamd", "Rspamd (spam filter)"),
@@ -66,8 +68,27 @@ fn cpu_model() -> (String, usize) {
     (model, cores)
 }
 
+/// "Firewall (ufw)" / "Firewall (firewalld)"; other labels as listed.
+pub fn service_label(name: &str, label: &str) -> String {
+    match name {
+        "firewall" | "ufw" => format!("Firewall ({})", cockpit_proto::platform::host().firewall().as_str()),
+        _ => label.to_string(),
+    }
+}
+
+/// GET /api/system/platform: the distribution, its package manager, firewall, PHP layout, logical → unit names,
+/// feature flags and the agent's probed facts (docs/PLATFORMS.md). Cached; refreshed after 10 minutes.
+async fn platform(State(state): State<AppState>, _user: CurrentUser) -> Json<cockpit_proto::platform::PlatformInfo> {
+    Json(state.platform_fresh(std::time::Duration::from_secs(600)).await)
+}
+
 async fn info(State(state): State<AppState>, _user: CurrentUser) -> AppResult<Json<Value>> {
     let inv = state.agent.call("system", Op::Inventory).await.unwrap_or(Value::Null);
+    // the inventory moment is a good time to pick up new facts (a PHP build installed, SELinux mode changed)
+    let s = state.clone();
+    tokio::spawn(async move {
+        s.platform_fresh(std::time::Duration::from_secs(60)).await;
+    });
     let (model, cores) = cpu_model();
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
     Ok(Json(json!({
@@ -121,7 +142,8 @@ pub async fn service_states(state: &AppState) -> Vec<Value> {
         .map(|(name, label)| {
             let s = data.as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(*name))).cloned().unwrap_or(Value::Null);
             json!({
-                "name": name, "label": label,
+                "name": name, "label": service_label(name, label),
+                "unit": s["unit"].as_str().map(String::from).unwrap_or_else(|| cockpit_proto::platform::host().unit_with(name, &cockpit_proto::platform::host_php()).unwrap_or_else(|| name.to_string())),
                 "active": s["active"].as_str().unwrap_or("missing"),
                 "enabled": s["enabled"].as_bool().unwrap_or(false),
                 "controllable": cockpit_proto::ops::controllable_service(name),
@@ -254,4 +276,21 @@ fn self_rss() -> u64 {
         .find_map(|l| l.strip_prefix("VmRSS:").and_then(|v| v.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok()))
         .map(|kb| kb * 1024)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn service_list_uses_logical_names() {
+        assert!(SERVICES.iter().any(|s| s.0 == "firewall") && !SERVICES.iter().any(|s| s.0 == "ufw"));
+        // the host is the generic Debian family in tests: the label and unit of release 0.1
+        assert_eq!(service_label("firewall", "Firewall"), "Firewall (ufw)");
+        assert_eq!(service_label("nginx", "Nginx"), "Nginx");
+        for (name, _) in SERVICES {
+            assert!(cockpit_proto::platform::host().unit(name).is_some(), "{name}");
+        }
+        assert_eq!(cockpit_proto::platform::host().unit("firewall").as_deref(), Some("ufw"));
+    }
 }

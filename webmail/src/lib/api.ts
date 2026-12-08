@@ -1,4 +1,4 @@
-// Tiny client for the cockpit-webmail API. Cookies (wm_sid / wm_k) are set by the server; every non-GET request
+// Tiny client for the neximus-webmail API. Cookies (wm_sid / wm_k) are set by the server; every non-GET request
 // carries `X-Webmail: 1` (CSRF guard). Errors are `{error}` JSON → ApiError.
 import type * as T from './types';
 

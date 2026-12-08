@@ -1,5 +1,6 @@
 <script lang="ts">
-	// Extensions of one PHP version: enable/disable (phpenmod/phpdismod + reload), install missing ones from apt.
+	// Extensions of one PHP version: enable/disable (Debian phpenmod/phpdismod; RHEL/Remi and Arch: the module's
+	// extension= line) + reload, install missing ones with the system's package manager.
 	import DataTable, { type Col, type Filter, type BulkAction } from '../DataTable.svelte';
 	import { runBulk } from '#lib/bulk.svelte.ts';
 	import { t } from '#lib/i18n.svelte.ts';
@@ -10,7 +11,7 @@
 	import Toggle from '../Toggle.svelte';
 	import { PackagePlus, Power, PowerOff, Lock } from '@lucide/svelte';
 
-	let { version, flavor = 'fpm' }: { version: string; flavor?: PhpFlavor } = $props();
+	let { version, flavor = 'fpm', sharedCli = false }: { version: string; flavor?: PhpFlavor; sharedCli?: boolean } = $props();
 
 	let list = $state<PhpExtension[] | null>(null);
 	let cliToo = $state(true);
@@ -109,7 +110,7 @@
 
 <div class="flex flex-wrap items-center justify-between gap-2 px-4 pt-4">
 	<p class="text-xs muted">{flavor === 'lsphp' ? t('Enabling or disabling restarts OpenLiteSpeed gracefully (LSPHP {v}).', { v: version }) : t('Enabling or disabling reloads PHP-FPM {v}.', { v: version })}</p>
-	{#if flavor !== 'lsphp'}<Toggle bind:checked={cliToo} disabled={session.readOnly} label={t('Apply also to PHP CLI')} />{/if}
+	{#if flavor !== 'lsphp' && !sharedCli}<Toggle bind:checked={cliToo} disabled={session.readOnly} label={t('Apply also to PHP CLI')} />{/if}
 </div>
 <DataTable
 	key="php-extensions"

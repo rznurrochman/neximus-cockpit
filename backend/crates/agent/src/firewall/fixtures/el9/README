@@ -1,0 +1,5 @@
+Real outputs of firewalld 1.3.4 (Rocky Linux 9, rockylinux:9 + dnf install firewalld, systemd container),
+captured 2026-12-07 by the WP5 port work (scripts under ~/.cache/neximus-port/wp5). stdout only, except
+info_missing, list_stopped, add_dup_rt, rm_*_missing, rich_bad: stdout followed by stderr.
+Exit codes: state 0, state_stopped 252, list_stopped 252, zone_of_iface 2 ("no zone": eth0 not bound),
+info_missing 101, rich_bad 105, add_dup_rt / rm_*_missing 0 (warnings ALREADY_ENABLED / NOT_ENABLED).

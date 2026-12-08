@@ -1,0 +1,11 @@
+# Installed where the distro ships no renewal timer (Arch; certbot from pip on the RHEL family).
+[Unit]
+Description=Neximus Cockpit: renew Let's Encrypt certificates twice a day
+
+[Timer]
+OnCalendar=*-*-* 00,12:00:00
+RandomizedDelaySec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

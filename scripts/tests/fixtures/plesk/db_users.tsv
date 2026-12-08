@@ -1,0 +1,6 @@
+id	login	db_id	dom_id	account_id	status
+1	wpuser	1	1	21	normal
+2	shopuser	2	2	22	normal
+3	shopro	2	2	23	normal
+4	pguser	4	6	24	normal
+5	anyuser	0	1	NULL	normal

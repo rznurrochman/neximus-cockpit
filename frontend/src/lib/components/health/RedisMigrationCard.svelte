@@ -3,7 +3,7 @@
 	// The switch happens in the 01:00–02:00 WIB window (a few seconds without Redis) and rolls back by itself on failure.
 	import { t } from '#lib/i18n.svelte.ts';
 	import { onMount, onDestroy } from 'svelte';
-	import { api } from '#lib/api.ts';
+	import { api, platformSupports } from '#lib/api.ts';
 	import { toasts, dialogs, runJob } from '#lib/ui.svelte.ts';
 	import { session } from '#lib/session.svelte.ts';
 	import type { RedisStatus } from '#lib/types.ts';
@@ -14,16 +14,26 @@
 	let busy = $state(false);
 	let err = $state('');
 	let timer: ReturnType<typeof setInterval> | undefined;
+	// Debian/Ubuntu only (packages.redis.io): the card is not shown on RHEL or Arch
+	let supported = $state(false);
 
 	async function load() {
 		try {
-			r = await api.maintenance.redis();
+			const v = await api.maintenance.redis();
+			// the API answers {supported: false} off Debian
+			if ((v as RedisStatus & { supported?: boolean }).supported === false) {
+				supported = false;
+				return;
+			}
+			r = v;
 			err = '';
 		} catch (e) {
 			err = e instanceof Error ? e.message : String(e);
 		}
 	}
-	onMount(() => {
+	onMount(async () => {
+		supported = await platformSupports('redis_migration', true);
+		if (!supported) return;
 		load();
 		timer = setInterval(() => r?.migration.state === 'running' && load(), 5000);
 	});
@@ -69,6 +79,7 @@
 	}
 </script>
 
+{#if supported}
 <div class="card space-y-3 p-4" id="redis">
 	<div class="flex items-center justify-between gap-2">
 		<div class="card-title flex items-center gap-1.5"><Database size={15} class="muted" />{t('Redis migration')}</div>
@@ -107,3 +118,4 @@
 		<p class="hint">{t('Window {from}–{to} WIB; postponed while a backup or apt runs.', { from: r.window.from, to: r.window.to })}</p>
 	{/if}
 </div>
+{/if}

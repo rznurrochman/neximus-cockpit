@@ -12,9 +12,9 @@ pub const ROLLBACK_REPO: &str = "cockpit-rollback";
 /// Rollback images kept per container / stack service.
 pub const ROLLBACK_KEEP: usize = 3;
 pub const TRIVY_BIN: &str = "/usr/local/bin/trivy";
-pub const TRIVY_CACHE: &str = "/var/lib/cockpit/trivy";
+pub const TRIVY_CACHE: &str = "/var/lib/neximus/trivy";
 /// Volume archives made before an update: `<dir>/<label>/<volume>.tar.zst`.
-pub const VOLUME_BACKUP_DIR: &str = "/var/lib/cockpit/backups/image-updates";
+pub const VOLUME_BACKUP_DIR: &str = "/var/lib/neximus/backups/image-updates";
 /// Volume archive folders older than this are removed.
 pub const VOLUME_BACKUP_DAYS: i64 = 14;
 /// Vulnerabilities stored per scan.

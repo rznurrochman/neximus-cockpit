@@ -10,6 +10,9 @@ use std::path::{Component, Path, PathBuf};
 
 pub const OWNER_LABEL: &str = "cockpit.owner";
 pub const PROJECT_LABEL: &str = "com.docker.compose.project";
+/// Security option every tenant container gets (security review X2): a process inside cannot gain privileges
+/// through setuid binaries or file capabilities.
+pub const NO_NEW_PRIVILEGES: &str = "no-new-privileges:true";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
@@ -96,6 +99,35 @@ pub fn bind_allowed(source: &str, roots: &[PathBuf]) -> Result<PathBuf, String> 
         return Err(format!("You may only mount folders inside {list} (not {source})."));
     }
     Ok(p)
+}
+
+/// Image repositories only the panel (or an administrator) may name (security review H1): the panel runs and
+/// re-tags images there as root (the Pure-FTPd container on Arch, rollback copies of image updates). A tenant who
+/// could pull or build such a name would replace the panel's image.
+pub const RESERVED_IMAGE_NAMESPACES: &[&str] = &["neximus", "cockpit", cockpit_proto::imgupd::ROLLBACK_REPO];
+
+/// The repository path of an image reference, without registry docker.io / library/, tag or digest, lowercase.
+pub fn image_repo(image: &str) -> String {
+    let i = image.trim().to_ascii_lowercase();
+    let i = i.split('@').next().unwrap_or("");
+    // the tag is after the last ':' that comes after the last '/' (a registry port has a '/' after it)
+    let i = match (i.rfind(':'), i.rfind('/')) {
+        (Some(c), Some(sl)) if c > sl => &i[..c],
+        (Some(c), None) => &i[..c],
+        _ => i,
+    };
+    let i = i.strip_prefix("docker.io/").or_else(|| i.strip_prefix("index.docker.io/")).or_else(|| i.strip_prefix("registry-1.docker.io/")).unwrap_or(i);
+    i.strip_prefix("library/").unwrap_or(i).to_string()
+}
+
+/// A tenant may not pull, build or run images in the panel's namespaces.
+pub fn tenant_image(image: &str) -> Result<(), String> {
+    let repo = image_repo(image);
+    let ns = repo.split('/').next().unwrap_or("");
+    if RESERVED_IMAGE_NAMESPACES.iter().any(|r| ns == *r || ns.starts_with(&format!("{r}-")) || ns.starts_with(&format!("{r}_"))) {
+        return Err(format!("\"{image}\": image names under {}/ are reserved for the panel.", ns));
+    }
+    Ok(())
 }
 
 /// Named volume of a tenant: "<username>_<name>" (an already prefixed name is kept).
@@ -249,6 +281,8 @@ const FORBIDDEN_SERVICE_KEYS: &[(&str, &str)] = &[
     ("cgroup", "the host cgroup namespace"),
     ("isolation", "isolation"),
     ("oom_kill_disable", "oom_kill_disable"),
+    // security review H1: "build" or "always" could replace an image tag other containers (or the panel) run
+    ("pull_policy", "pull_policy"),
 ];
 
 /// Validate a compose file for a tenant and return it rewritten (owner label, limits, loopback ports).
@@ -357,6 +391,20 @@ pub fn compose_for_tenant(yaml: &str, ctx: &ComposeCtx) -> Result<String, String
             }
             _ => {}
         }
+        // images: not the panel's names; a built image is named after its owner, so a build never replaces a tag
+        // another tenant's (or the panel's) containers run (security review H1)
+        let image = key(svc, "image").and_then(|x| x.as_str()).map(str::to_string);
+        if let Some(i) = &image {
+            tenant_image(i).map_err(&err)?;
+        }
+        if key(svc, "build").is_some_and(|b| !b.is_null()) {
+            if let Some(i) = &image {
+                let repo = image_repo(i);
+                if !repo.starts_with(&format!("{}_", ctx.username)) || repo.contains('/') {
+                    return Err(err(format!("an image built here must be named {}_<name> (not \"{i}\"): a build would replace that image for everyone.", ctx.username)));
+                }
+            }
+        }
         match key(svc, "build") {
             Some(Value::String(c)) => ctx.stack_file(c, "build context").map_err(&err)?,
             Some(Value::Mapping(b)) => {
@@ -445,6 +493,8 @@ pub fn compose_for_tenant(yaml: &str, ctx: &ComposeCtx) -> Result<String, String
                 }
             }
         }
+        // security review X2: no setuid/file-capability gain inside the container (the key itself is refused above)
+        svc.insert(s("security_opt"), Value::Sequence(vec![s(NO_NEW_PRIVILEGES)]));
         // owner label (list or map form)
         let labels = svc.entry(s("labels")).or_insert_with(|| Value::Mapping(Mapping::new()));
         match labels {
@@ -461,6 +511,45 @@ pub fn compose_for_tenant(yaml: &str, ctx: &ComposeCtx) -> Result<String, String
         }
     }
     serde_yaml::to_string(&doc).map_err(|e| e.to_string())
+}
+
+/// Bind sources of a compose file (absolute; relative ones resolved against `stack_dir`): what Docker will
+/// resolve at the next start (security review X1). Sources with an unresolved `${...}` are skipped (admin files).
+pub fn compose_bind_sources(yaml: &str, stack_dir: &Path) -> Vec<String> {
+    let Ok(mut doc) = serde_yaml::from_str::<Value>(yaml) else { return Vec::new() };
+    let _ = doc.apply_merge();
+    let mut out = Vec::new();
+    let Some(Value::Mapping(services)) = doc.get("services") else { return out };
+    let mut push = |src: &str| {
+        if src.is_empty() || src.contains('$') || src.starts_with('~') {
+            return;
+        }
+        let joined = if src.starts_with('/') { src.to_string() } else { format!("{}/{}", stack_dir.display(), src) };
+        if let Some(p) = normalize(&joined) {
+            let p = p.display().to_string();
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    };
+    for (_, svc) in services {
+        let Some(Value::Sequence(vols)) = svc.get("volumes") else { continue };
+        for v in vols {
+            match v {
+                Value::String(spec) => {
+                    let src = spec.split(':').next().unwrap_or("");
+                    if src.starts_with('/') || src.starts_with('.') {
+                        push(src);
+                    }
+                }
+                Value::Mapping(m) if key(m, "type").and_then(|x| x.as_str()) == Some("bind") => {
+                    push(key(m, "source").and_then(|x| x.as_str()).unwrap_or(""));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// Check a compose file is YAML with services (admins: no policy).
@@ -486,7 +575,7 @@ mod tests {
         }
     }
 
-    const DIR: &str = "/var/lib/cockpit/stacks/budi/app";
+    const DIR: &str = "/var/lib/neximus/stacks/budi/app";
 
     #[test]
     fn rewrites() {
@@ -495,9 +584,10 @@ mod tests {
         assert!(out.contains("127.0.0.1:8080:80"), "{out}");
         assert!(out.contains("127.0.0.1::9000"));
         assert!(out.contains("host_ip: 127.0.0.1"));
-        assert!(out.contains("/var/lib/cockpit/stacks/budi/app/data:/data"));
+        assert!(out.contains("/var/lib/neximus/stacks/budi/app/data:/data"));
         assert!(out.contains("cockpit.owner=budi"));
         assert!(out.contains("memory: 512M"));
+        assert!(out.contains("no-new-privileges:true"), "{out}");
         assert!(!out.contains("8g"));
     }
 
@@ -514,12 +604,20 @@ mod tests {
             "services:\n  a:\n    image: x\n    volumes: [{type: bind, source: /root, target: /r}]\n",
             "services:\n  a:\n    image: x\n    ports: ['0.0.0.0:8080:80']\n",
             "services:\n  a:\n    image: x\n    ports: ['80:80']\n",
-            "services:\n  a:\n    image: x\n    env_file: /etc/cockpit/secret.key\n",
+            "services:\n  a:\n    image: x\n    env_file: /etc/neximus/secret.key\n",
             "services:\n  a:\n    image: x\nsecrets:\n  k:\n    file: /etc/shadow\n",
             "services:\n  a:\n    image: x\nvolumes:\n  v:\n    driver_opts: {type: none, o: bind, device: /}\n",
             "services:\n  a:\n    image: x\nvolumes:\n  v:\n    external: true\n    name: other_data\n",
             "include: [other.yml]\nservices:\n  a:\n    image: x\n",
             "services:\n  a:\n    image: x\n    volumes_from: [other]\n",
+            // security review H1: the panel's images, a build replacing a shared tag, pull_policy
+            "services:\n  a:\n    image: neximus/pure-ftpd:current\n",
+            "services:\n  a:\n    image: docker.io/neximus/pure-ftpd\n",
+            "services:\n  a:\n    image: cockpit-rollback/x:1\n",
+            "services:\n  a:\n    image: nginx:1.27\n    build: .\n",
+            "services:\n  a:\n    image: budi_app/../x\n    build: .\n",
+            "services:\n  a:\n    image: budi_x\n    pull_policy: build\n    build: .\n",
+            "services:\n  a:\n    image: nginx\n    pull_policy: always\n",
         ];
         for y in bad {
             assert!(compose_for_tenant(y, &ctx(DIR)).is_err(), "should refuse: {y}");
@@ -527,6 +625,31 @@ mod tests {
         // allowed: home bind, privileged false
         let ok = "services:\n  a:\n    image: x\n    privileged: false\n    volumes: ['/var/www/users/budi/site:/site:ro']\n";
         assert!(compose_for_tenant(ok, &ctx(DIR)).is_ok());
+        // a build named after its owner, or without a name (compose names it <project>-<service>)
+        for ok in ["services:\n  a:\n    image: budi_app:1\n    build: .\n", "services:\n  a:\n    build: .\n"] {
+            assert!(compose_for_tenant(ok, &ctx(DIR)).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn bind_sources_of_a_compose_file() {
+        let y = "services:\n  a:\n    image: x\n    volumes: ['./data:/data', '/var/www/users/budi/site:/site:ro', 'named:/n', {type: bind, source: ../app/conf, target: /c}, '${HOME}/x:/h']\n  b:\n    image: y\n    volumes: ['./data:/again']\n";
+        let got = compose_bind_sources(y, Path::new(DIR));
+        assert_eq!(got, vec![format!("{DIR}/data"), "/var/www/users/budi/site".to_string(), format!("{DIR}/conf")]);
+        assert!(compose_bind_sources("not: [yaml", Path::new(DIR)).is_empty());
+    }
+
+    #[test]
+    fn reserved_images() {
+        assert_eq!(image_repo("docker.io/library/Nginx:1.27@sha256:abc"), "nginx");
+        assert_eq!(image_repo("localhost:5000/neximus/x:1"), "localhost:5000/neximus/x");
+        assert_eq!(image_repo("neximus/pure-ftpd"), "neximus/pure-ftpd");
+        for bad in ["neximus/pure-ftpd:current", "docker.io/neximus/pure-ftpd", "index.docker.io/neximus/x", "NEXIMUS/x", "cockpit-rollback/web:1", "cockpit/x", "neximus-foo/bar"] {
+            assert!(tenant_image(bad).is_err(), "{bad}");
+        }
+        for ok in ["nginx", "ghcr.io/neximus/x", "neximusfan/x", "budi_app:1", "library/redis:7"] {
+            assert!(tenant_image(ok).is_ok(), "{ok}");
+        }
     }
 
     #[test]

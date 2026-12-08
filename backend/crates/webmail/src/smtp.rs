@@ -126,7 +126,7 @@ async fn send_inner(ep: &Endpoint, user: &str, pass: &str, from: &str, rcpts: &[
     Ok(())
 }
 
-/// For `cockpit-webmail check`: greeting + EHLO only.
+/// For `neximus-webmail check`: greeting + EHLO only.
 pub async fn probe(ep: &Endpoint) -> bool {
     let fut = async {
         let mut c = Conn::connect(ep, ep.port == 465).await?;

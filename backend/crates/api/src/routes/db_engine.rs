@@ -1,8 +1,8 @@
 //! Connections to the hosted database servers and the provisioning statements.
 //!
 //! The panel connects as `cockpit_admin` (created by the agent's `DbBootstrap`), its passwords in the API's
-//! environment (COCKPIT_MARIADB_PASSWORD / COCKPIT_POSTGRES_PASSWORD, from /etc/cockpit/cockpit.env):
-//! - MariaDB through its Unix socket (COCKPIT_MARIADB_SOCKET, default /run/mysqld/mysqld.sock), so accounts
+//! environment (COCKPIT_MARIADB_PASSWORD / COCKPIT_POSTGRES_PASSWORD, from /etc/neximus/cockpit.env):
+//! - MariaDB through its Unix socket (COCKPIT_MARIADB_SOCKET, default `Platform::mariadb_socket`), so accounts
 //!   `'user'@'localhost'` match;
 //! - PostgreSQL over TCP 127.0.0.1:5432 (COCKPIT_POSTGRES_HOST / _PORT) with password authentication.
 //!
@@ -49,8 +49,10 @@ fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
 }
 
+/// COCKPIT_MARIADB_SOCKET, else this platform's socket (/run/mysqld/mysqld.sock on Debian and Arch,
+/// /var/lib/mysql/mysql.sock on the RHEL family).
 pub fn mariadb_socket() -> String {
-    env("COCKPIT_MARIADB_SOCKET", "/run/mysqld/mysqld.sock")
+    env("COCKPIT_MARIADB_SOCKET", cockpit_proto::platform::host().mariadb_socket())
 }
 
 pub fn pg_host() -> String {

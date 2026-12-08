@@ -1,16 +1,41 @@
-//! systemd services, apt packages, and the host inventory.
+//! systemd services, packages of the components (through `crate::pkg`: apt, dnf or pacman), and the host inventory.
+//! Debian/Ubuntu keep exactly the commands of release 0.2 (scripts/tests check the argv); RHEL and Arch follow
+//! docs/PLATFORMS.md.
 use crate::cmd::{cmd, Run};
 use crate::fsx;
 use crate::log::Log;
+use crate::pkg;
 use crate::sys::{self, R};
 use crate::web;
+use cockpit_proto::platform::{Family, Feature, PgInit, PhpSlot, Platform};
 use cockpit_proto::{controllable_service, Component, ServiceVerb};
 use serde_json::{json, Value};
 use std::path::Path;
-use tokio::sync::Mutex;
 
-pub(crate) static APT: Mutex<()> = Mutex::const_new(());
-const POLICY_RC: &str = "/usr/sbin/policy-rc.d";
+// ------------------------------------------------------------------ names kept for the other modules (use crate::pkg)
+
+/// The package lock (now `pkg::LOCK`).
+pub(crate) use crate::pkg::LOCK as APT;
+/// dpkg / apt-cache parsers (now in `pkg::apt`).
+#[allow(unused_imports)]
+pub(crate) use crate::pkg::apt::{parse_dpkg, parse_policy};
+
+/// The platform's package tool with its fixed options followed by `args` (Debian: apt-get as before the port).
+/// Prefer `pkg::install` / `pkg::run`.
+pub(crate) fn apt_pub(args: &[&str]) -> Run {
+    pkg::run(args)
+}
+
+/// Service hold during package jobs (now `pkg::hold_services`).
+pub(crate) struct HoldServices;
+
+impl HoldServices {
+    pub(crate) fn on(keep_docker: bool) -> pkg::ServiceHold {
+        pkg::hold_services(keep_docker)
+    }
+}
+
+// ------------------------------------------------------------------ services
 
 pub async fn status(services: &[String]) -> R<Value> {
     let mut out = Vec::new();
@@ -38,7 +63,7 @@ pub async fn status(services: &[String]) -> R<Value> {
 }
 
 pub async fn action(service: &str, verb: ServiceVerb) -> R<Value> {
-    if !controllable_service(service) {
+    if !controllable_service(service) && !controllable_service(&sys::logical(service)) {
         return Err(format!("The panel does not control {service}."));
     }
     cmd("systemctl").args([verb.as_str(), "--", service]).timeout(180).ok().await?;
@@ -46,41 +71,7 @@ pub async fn action(service: &str, verb: ServiceVerb) -> R<Value> {
 }
 
 fn apt(args: &[&str]) -> Run {
-    cmd("apt-get")
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        // needrestart would restart services that use an upgraded library (the mail server among them)
-        .env("NEEDRESTART_MODE", "l")
-        .env("NEEDRESTART_SUSPEND", "1")
-        .args(["-y", "-q", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"])
-        // wait for apt-daily / unattended-upgrades instead of failing on their lock
-        .args(["-o", "DPkg::Lock::Timeout=600", "-o", "Acquire::http::Timeout=30", "-o", "Acquire::https::Timeout=30"])
-        .args(args)
-        .timeout(3600)
-}
-
-pub(crate) fn apt_pub(args: &[&str]) -> Run {
-    apt(args)
-}
-
-/// Keeps freshly installed services from starting (and failing on a busy port) during install.
-struct NoAutostart(bool);
-
-impl NoAutostart {
-    fn on() -> NoAutostart {
-        if Path::new(POLICY_RC).exists() {
-            return NoAutostart(false);
-        }
-        let ok = fsx::write_atomic(Path::new(POLICY_RC), b"#!/bin/sh\n# Neximus Cockpit: no service starts during package installs\nexit 101\n", 0o755, Some((0, 0))).is_ok();
-        NoAutostart(ok)
-    }
-}
-
-impl Drop for NoAutostart {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = std::fs::remove_file(POLICY_RC);
-        }
-    }
+    pkg::run(args)
 }
 
 fn distro() -> (String, String) {
@@ -110,13 +101,27 @@ async fn start_units(units: &[String], log: &Log) {
     }
 }
 
+/// After a PHP build was installed or removed: the process-wide slots (Arch) and the managed default CLI
+/// (/usr/local/bin/php on RHEL/Arch; Debian keeps update-alternatives, nothing changes there).
+async fn php_changed() {
+    let slots = sys::php_slots(sys::platform()).await;
+    cockpit_proto::platform::set_host_php_slots(slots);
+    crate::php::ensure_default_cli(&web::php_installed());
+}
+
+const CERTBOT_HOOK: &str = "#!/bin/sh\n# Managed by Neximus Cockpit\nnginx -t -q && { systemctl reload nginx 2>/dev/null || nginx -s reload; }\n";
+
 pub async fn install(c: &Component, log: &Log) -> R<Value> {
-    let _g = APT.lock().await;
+    let _g = pkg::LOCK.lock().await;
+    let p = sys::platform();
+    if p.family != Family::Debian {
+        return install_other(p, c, log).await;
+    }
     let (id, codename) = distro();
     if id != "ubuntu" && id != "debian" {
         return Err(format!("Package installs support Ubuntu and Debian (this is {id})."));
     }
-    let _guard = NoAutostart::on();
+    let _guard = pkg::no_autostart();
     let mut units: Vec<String> = Vec::new();
     let base = ["ca-certificates", "curl", "gnupg"];
     if *c == Component::Modsecurity {
@@ -148,11 +153,7 @@ pub async fn install(c: &Component, log: &Log) -> R<Value> {
                 }
                 apt(&["update"]).stream_ok(log).await?;
             }
-            let mut pkgs: Vec<String> = ["fpm", "cli", "mysql", "pgsql", "mbstring", "xml", "curl", "zip", "gd", "intl", "bcmath", "redis"].iter().map(|e| format!("php{v}-{e}")).collect();
-            // opcache is built into PHP 8.5+
-            if v.as_str() < "8.5" {
-                pkgs.push(format!("php{v}-opcache"));
-            }
+            let pkgs = p.component_install_packages(c);
             apt(&["install"]).args(&pkgs).stream_ok(log).await?;
             units.push(format!("php{v}-fpm"));
         }
@@ -166,13 +167,11 @@ pub async fn install(c: &Component, log: &Log) -> R<Value> {
         }
         Component::PureFtpd => {
             apt(&["install", "pure-ftpd"]).stream_ok(log).await?;
-            configure_pureftpd()?;
-            units.push("pure-ftpd".into());
+            // configuration, enable and (re)start: the FTP module (after the no-autostart guard, below)
         }
         Component::Certbot => {
             apt(&["install", "certbot", "python3-certbot-dns-cloudflare"]).stream_ok(log).await?;
-            let hook = "#!/bin/sh\n# Managed by Neximus Cockpit\nnginx -t -q && { systemctl reload nginx 2>/dev/null || nginx -s reload; }\n";
-            fsx::write_atomic(Path::new(cockpit_proto::paths::CERTBOT_DEPLOY_HOOK), hook.as_bytes(), 0o755, Some((0, 0))).map_err(|e| e.to_string())?;
+            fsx::write_atomic(Path::new(cockpit_proto::paths::CERTBOT_DEPLOY_HOOK), CERTBOT_HOOK.as_bytes(), 0o755, Some((0, 0))).map_err(|e| e.to_string())?;
             units.push("certbot.timer".into());
         }
         Component::Docker => {
@@ -219,6 +218,12 @@ pub async fn install(c: &Component, log: &Log) -> R<Value> {
         }
     }
     drop(_guard);
+    if *c == Component::PureFtpd {
+        crate::ftp::configure(log).await?;
+    }
+    if matches!(c, Component::Php { .. }) {
+        php_changed().await;
+    }
     start_units(&units, log).await;
     if *c == Component::Openlitespeed {
         crate::engines::ensure_ols_started(log).await;
@@ -226,58 +231,207 @@ pub async fn install(c: &Component, log: &Log) -> R<Value> {
     Ok(json!({ "installed": c }))
 }
 
-/// Debian's pure-ftpd reads one file per option in /etc/pure-ftpd/conf.
-fn configure_pureftpd() -> R<()> {
-    let conf = Path::new("/etc/pure-ftpd/conf");
-    let set = |k: &str, v: &str| fsx::write_str(&conf.join(k).to_string_lossy(), &format!("{v}\n"), 0o644);
-    set("PureDB", cockpit_proto::paths::PUREFTPD_PDB)?;
-    set("ChrootEveryone", "yes")?;
-    set("NoAnonymous", "yes")?;
-    set("PassivePortRange", "39000 39100")?;
-    set("UnixAuthentication", "no")?;
-    set("PAMAuthentication", "no")?;
-    set("CreateHomeDir", "no")?;
-    let auth = Path::new("/etc/pure-ftpd/auth/50puredb");
-    if std::fs::symlink_metadata(auth).is_err() {
-        let _ = std::fs::create_dir_all("/etc/pure-ftpd/auth");
-        std::os::unix::fs::symlink("../conf/PureDB", auth).map_err(|e| e.to_string())?;
+/// RHEL family and Arch: repositories per docs/PLATFORMS.md, packages from `Platform::component_install_packages`,
+/// units through the logical names. Caller holds `pkg::LOCK`.
+async fn install_other(p: &Platform, c: &Component, log: &Log) -> R<Value> {
+    let rhel = p.family == Family::Rhel;
+    let mut units: Vec<String> = Vec::new();
+    let mut pkgs = p.component_install_packages(c);
+    match c {
+        Component::Modsecurity => return crate::security::modsec_install(log).await,
+        Component::Openlitespeed | Component::Lsphp { .. } => {
+            if !p.supports(Feature::Openlitespeed) {
+                return Err("OpenLiteSpeed is not available on Arch Linux (not in the official repositories).".into());
+            }
+            // RHEL family: LiteSpeed's RPM repository (repo, packages, lock to the loopback, start: engines.rs)
+            return crate::engines::install_rpm(p, c, log).await;
+        }
+        Component::Nginx => {
+            if let (true, Some((baseurl, key))) = (rhel, p.repos().nginx) {
+                pkg::dnf::ensure_repo_file("nginx", "nginx stable repo", &baseurl, &key, true)?;
+            }
+            units.push(sys::unit("nginx"));
+        }
+        Component::Php { version: v } => {
+            let build = if rhel {
+                pkg::dnf::ensure_remi(p, log).await?;
+                let fpm = format!("php{}-php-fpm", cockpit_proto::platform::php_tag(v));
+                let found = cmd("dnf").args(["-q", "repoquery", "--latest-limit", "1", "--qf", "%{name}\n", &fpm]).timeout(300).output().await.map(|o| o.stdout.contains(&fpm)).unwrap_or(false);
+                if !found {
+                    return Err(format!("PHP {v} is not available from Remi for EL{} (package {fpm}).", p.major));
+                }
+                p.php().resolve(v)
+            } else {
+                // Arch: no versioned packages; the slot whose repository version is v
+                let si = cmd("pacman").args(["-Si", "php", "php-legacy"]).timeout(60).output().await.map(|o| pkg::pacman::parse_si(&o.stdout)).unwrap_or_default();
+                let slot = pkg::pacman::php_slot_for(v, &si).ok_or_else(|| {
+                    let offered: Vec<String> = ["php", "php-legacy"].iter().filter_map(|n| si.get(*n).map(|ver| format!("{n} {ver}"))).collect();
+                    format!("Arch Linux ships PHP only as php and php-legacy ({}); PHP {v} is not one of them.", offered.join(", "))
+                })?;
+                p.php_with(vec![PhpSlot { id: slot.into(), version: v.clone() }]).resolve(v)
+            };
+            let build = build.ok_or_else(|| format!("PHP {v}: unknown version."))?;
+            pkgs = build.install_packages();
+            units.push(build.unit());
+        }
+        Component::Mariadb => {
+            if rhel {
+                let r = p.repos();
+                if let Some((baseurl, key)) = r.mariadb {
+                    if r.mariadb_module_disable {
+                        let _ = cmd("dnf").args(["-y", "-q", "module", "disable", "mariadb", "mysql"]).timeout(300).stream(log).await;
+                    }
+                    pkg::dnf::ensure_repo_file("MariaDB", "MariaDB 10.11", &baseurl, &key, true)?;
+                }
+            }
+            units.push(sys::unit("mariadb"));
+        }
+        Component::Postgresql => {
+            if let (true, Some(m)) = (rhel, p.repos().postgresql_module) {
+                cmd("dnf").args(["-y", "-q", "module", "enable", &m]).timeout(300).stream_ok(log).await?;
+            }
+            units.push(sys::unit("postgresql"));
+        }
+        Component::PureFtpd => {
+            // native (EPEL) on RHEL; Arch: Docker here, the container is built by ftp::configure below
+            if rhel {
+                pkg::dnf::ensure_epel(p, log).await?;
+            }
+        }
+        Component::Certbot => {
+            if rhel {
+                pkg::dnf::ensure_epel(p, log).await?;
+            }
+            units.push(sys::unit("certbot.timer"));
+        }
+        Component::Docker => {
+            if rhel {
+                let r = p.repos();
+                let conflicts: Vec<String> = pkg::installed_versions(&r.docker_conflicts).await.into_keys().collect();
+                if !conflicts.is_empty() {
+                    log.line(format!("Removing {} (they conflict with Docker CE)", conflicts.join(", ")));
+                    pkg::remove_locked(&conflicts, log).await?;
+                }
+                if let Some(url) = r.docker {
+                    pkg::dnf::ensure_repo_url(&url, log).await?;
+                }
+            }
+            units.push(sys::unit("docker"));
+        }
+        Component::Ufw | Component::Zstd => {}
+        Component::Fail2ban => {
+            if rhel {
+                pkg::dnf::ensure_epel(p, log).await?;
+            }
+            units.push(sys::unit("fail2ban"));
+        }
+        Component::Apache => units.push(sys::unit("apache2")),
     }
-    let passwd = Path::new(cockpit_proto::paths::PUREFTPD_PASSWD);
-    if !passwd.exists() {
-        fsx::write_atomic(passwd, b"", 0o600, Some((0, 0))).map_err(|e| e.to_string())?;
+    // services keep running during the install (RPM and pacman never start what they install)
+    let hold = pkg::hold_services(*c != Component::Docker);
+    pkg::install_locked(&pkgs, log).await?;
+    drop(hold);
+    match c {
+        Component::Mariadb if p.family == Family::Arch && !Path::new("/var/lib/mysql/mysql").exists() => {
+            cmd("mariadb-install-db").args(["--user=mysql", "--basedir=/usr", "--datadir=/var/lib/mysql"]).timeout(600).stream_ok(log).await?;
+        }
+        Component::Postgresql => init_postgres(p, log).await?,
+        Component::PureFtpd => {
+            if p.ftp().is_container() {
+                start_units(&[sys::unit("docker")], log).await;
+            }
+            crate::ftp::configure(log).await?;
+        }
+        Component::Certbot => {
+            fsx::write_atomic(Path::new(cockpit_proto::paths::CERTBOT_DEPLOY_HOOK), CERTBOT_HOOK.as_bytes(), 0o755, Some((0, 0))).map_err(|e| e.to_string())?;
+        }
+        Component::Fail2ban => crate::security::f2b_defaults_after_install(log).await?,
+        Component::Apache => {
+            let ctx = web::detect_ctx().await;
+            crate::engines::configure_apache(&ctx, log).await?;
+        }
+        Component::Php { .. } => php_changed().await,
+        _ => {}
+    }
+    start_units(&units, log).await;
+    Ok(json!({ "installed": c }))
+}
+
+/// RHEL: `postgresql-setup --initdb`; Arch: `initdb` as postgres. Then `include_dir = 'conf.d'` (the panel's
+/// tuning drop-ins), as the installer does.
+/// initdb authentication of a new PostgreSQL cluster (never initdb's default `trust`)
+const PG_INIT_AUTH: [&str; 2] = ["--auth-local=peer", "--auth-host=scram-sha-256"];
+
+async fn init_postgres(p: &Platform, log: &Log) -> R<()> {
+    let pg = p.pg("");
+    let empty = std::fs::read_dir(&pg.data_dir).map(|mut rd| rd.next().is_none()).unwrap_or(true);
+    if empty {
+        match pg.init {
+            PgInit::Package => {}
+            // same authentication as the installer: peer for local sockets, scram for TCP (initdb's default is
+            // `trust` on Arch — anyone on the host could log in — and RHEL's `ident` breaks the panel's password logins)
+            PgInit::PostgresqlSetup => {
+                cmd("postgresql-setup").arg("--initdb").env("PGSETUP_INITDB_OPTIONS", &PG_INIT_AUTH.join(" ")).timeout(600).stream_ok(log).await?
+            }
+            PgInit::Initdb => {
+                cmd("runuser")
+                    .args(["-u", "postgres", "--", "initdb", "--locale=C.UTF-8", "--encoding=UTF8"])
+                    .args(PG_INIT_AUTH)
+                    .args(["-D", &pg.data_dir])
+                    .timeout(600)
+                    .stream_ok(log)
+                    .await?
+            }
+        }
+    }
+    if pg.needs_include_dir {
+        let conf = format!("{}/postgresql.conf", pg.conf_dir);
+        let text = std::fs::read_to_string(&conf).unwrap_or_default();
+        if !text.is_empty() && !text.lines().any(|l| l.trim_start().starts_with("include_dir")) {
+            let dir = format!("{}/conf.d", pg.conf_dir);
+            let owner = sys::user("postgres").map(|u| (u.uid, u.gid));
+            fsx::ensure_dir(Path::new(&dir), 0o700, owner).map_err(|e| e.to_string())?;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&conf).map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut f, b"\n# Neximus Cockpit drop-ins\ninclude_dir = 'conf.d'\n").map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
 
 pub async fn update(upgrade: bool, log: &Log) -> R<Value> {
-    let _g = APT.lock().await;
-    apt(&["update"]).stream_ok(log).await?;
+    let _g = pkg::LOCK.lock().await;
+    pkg::refresh_locked(log).await?;
     if upgrade {
-        apt(&["upgrade"]).stream_ok(log).await?;
+        if pkg::mgr() == cockpit_proto::platform::PkgMgr::Pacman {
+            log.line("Arch Linux: a full system upgrade (pacman -Syu); check the Arch news before rebooting.");
+        }
+        pkg::upgrade_all_locked(log).await?;
     }
-    let o = cmd("apt-get").args(["-s", "upgrade"]).env("DEBIAN_FRONTEND", "noninteractive").output().await?;
-    let pending = o.stdout.lines().filter(|l| l.starts_with("Inst ")).count();
-    Ok(json!({ "upgraded": upgrade, "pending": pending, "reboot_required": Path::new("/var/run/reboot-required").exists() }))
+    let pending = pkg::pending_count().await;
+    let (reboot_required, _) = pkg::reboot_required().await;
+    Ok(json!({ "upgraded": upgrade, "pending": pending, "reboot_required": reboot_required }))
 }
 
-async fn pkg_version(pkg: &str) -> Option<String> {
-    let o = cmd("dpkg-query").args(["-W", "-f=${Status}|${Version}", pkg]).output().await.ok()?;
-    let (status, version) = o.stdout.split_once('|')?;
-    (o.ok() && status.ends_with("installed")).then(|| version.to_string())
+/// First package of a component on this platform ("is it installed, which version").
+fn main_package(c: &Component) -> String {
+    c.packages().into_iter().next().unwrap_or_default()
 }
 
 pub async fn inventory() -> R<Value> {
     let os = sys::os_release();
+    let debian = sys::platform().family == Family::Debian;
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string();
     let ctx = web::detect_ctx().await;
     let nginx = web::nginx_version().await.map(|(a, b, c)| format!("{a}.{b}.{c}"));
-    let mariadb = match pkg_version("mariadb-server").await {
+    let mariadb = match pkg::installed(&main_package(&Component::Mariadb)).await {
         Some(v) => Some(v),
-        None => pkg_version("mysql-server").await,
+        None if debian => pkg::installed("mysql-server").await,
+        None => None,
     };
-    let docker = match pkg_version("docker-ce").await {
+    let docker = match pkg::installed(&main_package(&Component::Docker)).await {
         Some(v) => Some(v),
-        None => pkg_version("docker.io").await,
+        None if debian => pkg::installed("docker.io").await,
+        None => None,
     };
     Ok(json!({
         "hostname": sys::hostname(),
@@ -287,11 +441,11 @@ pub async fn inventory() -> R<Value> {
             "nginx": nginx,
             "php": web::php_installed(),
             "mariadb": mariadb,
-            "postgres": pkg_version("postgresql").await,
-            "pure_ftpd": pkg_version("pure-ftpd").await,
+            "postgres": pkg::installed(&main_package(&Component::Postgresql)).await,
+            "pure_ftpd": pkg::installed("pure-ftpd").await,
             "docker": docker,
-            "certbot": pkg_version("certbot").await,
-            "ufw": pkg_version("ufw").await,
+            "certbot": pkg::installed("certbot").await,
+            "ufw": pkg::installed(&main_package(&Component::Ufw)).await,
             "zstd": sys::which("zstd").is_some(),
         },
         "web": { "user": ctx.web_user, "ipv6": ctx.ipv6, "http2_directive": ctx.http2_directive },
@@ -300,109 +454,24 @@ pub async fn inventory() -> R<Value> {
 
 // ------------------------------------------------------------------ packages status, upgrade, remove (phase 5)
 
-/// policy-rc.d that keeps the listed services as they are (no stop/start/restart from package scripts) while apt
-/// runs: the mail server always, Docker unless Docker itself is being upgraded. Other services (the component
-/// being upgraded) restart normally.
-pub(crate) struct HoldServices(bool);
-
-impl HoldServices {
-    pub(crate) fn on(keep_docker: bool) -> HoldServices {
-        if Path::new(POLICY_RC).exists() {
-            return HoldServices(false);
-        }
-        let docker = if keep_docker { "|docker|containerd" } else { "" };
-        let body = format!("#!/bin/sh\n# Neximus Cockpit: leave these services alone during this apt run\ncase \"$1\" in postfix|postfix@*|dovecot|rspamd|redis-server{docker}) exit 101 ;; esac\nexit 0\n");
-        let ok = fsx::write_atomic(Path::new(POLICY_RC), body.as_bytes(), 0o755, Some((0, 0))).is_ok();
-        HoldServices(ok)
-    }
-}
-
-impl Drop for HoldServices {
-    fn drop(&mut self) {
-        if self.0 {
-            let _ = std::fs::remove_file(POLICY_RC);
-        }
-    }
-}
-
-/// `dpkg-query -W -f '${Package}\t${db:Status-Abbrev}\t${Version}\n'` → package → version (installed ones only)
-pub fn parse_dpkg(text: &str) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() >= 3 && f[1].starts_with("ii") && !f[2].is_empty() {
-            out.insert(f[0].split(':').next().unwrap_or(f[0]).to_string(), f[2].to_string());
-        }
-    }
-    out
-}
-
-/// `apt-cache policy <pkgs>` → package → (installed, candidate); "(none)" becomes None.
-pub fn parse_policy(text: &str) -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
-    let mut out = std::collections::HashMap::new();
-    let mut cur: Option<String> = None;
-    let val = |l: &str| {
-        let v = l.split_once(':').map(|x| x.1.trim()).unwrap_or("");
-        if v.is_empty() || v == "(none)" { None } else { Some(v.to_string()) }
-    };
-    for line in text.lines() {
-        if !line.starts_with(' ') && line.trim_end().ends_with(':') {
-            let name = line.trim_end().trim_end_matches(':').to_string();
-            out.insert(name.clone(), (None, None));
-            cur = Some(name);
-            continue;
-        }
-        let t = line.trim();
-        if let Some(name) = &cur {
-            if t.starts_with("Installed:") {
-                if let Some(e) = out.get_mut(name) {
-                    e.0 = val(t);
-                }
-            } else if t.starts_with("Candidate:") {
-                if let Some(e) = out.get_mut(name) {
-                    e.1 = val(t);
-                }
-            }
-        }
-    }
-    out
-}
-
-async fn installed_versions(pkgs: &[String]) -> std::collections::HashMap<String, String> {
-    let mut c = cmd("dpkg-query").args(["-W", "-f", "${Package}\t${db:Status-Abbrev}\t${Version}\n"]);
-    for p in pkgs {
-        c = c.arg(p);
-    }
-    // exit 1 when some packages are unknown: the known ones are still printed
-    c.timeout(60).output().await.map(|o| parse_dpkg(&o.stdout)).unwrap_or_default()
-}
-
-async fn policy(pkgs: &[String]) -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
-    let mut c = cmd("apt-cache").arg("policy");
-    for p in pkgs {
-        c = c.arg(p);
-    }
-    c.timeout(120).output().await.map(|o| parse_policy(&o.stdout)).unwrap_or_default()
-}
-
-async fn held() -> std::collections::HashSet<String> {
-    cmd("apt-mark").arg("showhold").timeout(60).output().await.map(|o| o.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
-}
-
 pub async fn package_status() -> R<Value> {
+    let debian = sys::platform().family == Family::Debian;
+    pkg::release_stale_masks();
     let comps = Component::all();
     let mut all: Vec<String> = comps.iter().flat_map(|c| c.packages()).collect();
-    all.push("docker.io".into());
+    if debian {
+        all.push("docker.io".into());
+    }
     all.sort();
     all.dedup();
-    let inst = installed_versions(&all).await;
-    let pol = policy(&all).await;
-    let hold = held().await;
+    let inst = pkg::installed_versions(&all).await;
+    let pol = pkg::policy(&all).await;
+    let hold = pkg::held().await;
     let mut rows = Vec::new();
     for c in comps {
         let mut pkgs = c.packages();
         // Debian's docker.io instead of Docker's own packages
-        if c == Component::Docker && !inst.contains_key("docker-ce") && inst.contains_key("docker.io") {
+        if debian && c == Component::Docker && !inst.contains_key("docker-ce") && inst.contains_key("docker.io") {
             pkgs = vec!["docker.io".into()];
         }
         let main = &pkgs[0];
@@ -410,10 +479,11 @@ pub async fn package_status() -> R<Value> {
         let candidate = pol.get(main).and_then(|p| p.1.clone());
         let installed_pkgs: Vec<&String> = pkgs.iter().filter(|p| inst.contains_key(*p)).collect();
         // only an installed component can be upgraded (a leftover -common package does not count)
-        let upgradable = version.is_some() && installed_pkgs.iter().any(|p| {
-            let cand = pol.get(*p).and_then(|x| x.1.clone());
-            cand.is_some_and(|c| Some(&c) != inst.get(*p)) && !hold.contains(*p)
-        });
+        let upgradable = version.is_some()
+            && installed_pkgs.iter().any(|p| {
+                let cand = pol.get(*p).and_then(|x| x.1.clone());
+                cand.is_some_and(|c| Some(&c) != inst.get(*p)) && !hold.contains(*p)
+            });
         rows.push(json!({
             "component": c,
             "label": c.label(),
@@ -429,14 +499,14 @@ pub async fn package_status() -> R<Value> {
 }
 
 pub async fn package_upgrade(c: &Component, force: bool, log: &Log) -> R<Value> {
-    let _g = APT.lock().await;
+    let _g = pkg::LOCK.lock().await;
     let pkgs = c.packages();
-    let inst = installed_versions(&pkgs).await;
+    let inst = pkg::installed_versions(&pkgs).await;
     let targets: Vec<String> = pkgs.iter().filter(|p| inst.contains_key(*p)).cloned().collect();
     if targets.is_empty() {
         return Err(format!("{} is not installed.", c.label()));
     }
-    let hold = held().await;
+    let hold = pkg::held().await;
     let nginx_held = *c == Component::Nginx && hold.contains("nginx");
     if nginx_held && !force {
         return Err("nginx is held for ModSecurity: upgrading it disables ModSecurity until the module is rebuilt (Security → WAF → Install ModSecurity). Use force to upgrade anyway.".into());
@@ -444,30 +514,32 @@ pub async fn package_upgrade(c: &Component, force: bool, log: &Log) -> R<Value> 
     if *c == Component::Docker {
         log.line("WARNING: upgrading Docker restarts the Docker daemon and every container.");
     }
-    let _guard = HoldServices::on(*c != Component::Docker);
-    if nginx_held {
-        cmd("apt-mark").args(["unhold", "nginx"]).ok().await?;
+    if pkg::mgr() == cockpit_proto::platform::PkgMgr::Pacman {
+        log.line("Arch Linux has no partial upgrades: this upgrades the whole system (pacman -Syu).");
     }
-    apt(&["update"]).stream_ok(log).await?;
-    let mut args: Vec<&str> = vec!["install", "--only-upgrade"];
-    args.extend(targets.iter().map(String::as_str));
-    let r = apt(&args).stream_ok(log).await;
+    let _guard = pkg::hold_services(*c != Component::Docker);
     if nginx_held {
-        let _ = cmd("apt-mark").args(["hold", "nginx"]).ok().await;
+        pkg::set_hold("nginx", false).await?;
+    }
+    pkg::refresh_locked(log).await?;
+    let r = pkg::upgrade_locked(&targets, log).await;
+    if nginx_held {
+        let _ = pkg::set_hold("nginx", true).await;
         log.line("nginx is held again; rebuild ModSecurity for the new nginx (Security → WAF).");
     }
     r?;
-    let after = installed_versions(&targets).await;
+    let after = pkg::installed_versions(&targets).await;
     Ok(json!({ "component": c, "versions": after }))
 }
 
 pub async fn package_remove(c: &Component, log: &Log) -> R<Value> {
-    let _g = APT.lock().await;
+    let _g = pkg::LOCK.lock().await;
     if *c == Component::Nginx {
         return Err("nginx serves every site and the panel: it cannot be removed here.".into());
     }
     if let Component::Php { version } = c {
-        let pools: Vec<String> = std::fs::read_dir(format!("/etc/php/{version}/fpm/pool.d"))
+        let pool_dir = cockpit_proto::platform::host_php().resolve(version).map(|b| b.pool_dir()).unwrap_or_else(|| format!("/etc/php/{version}/fpm/pool.d"));
+        let pools: Vec<String> = std::fs::read_dir(pool_dir)
             .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("cockpit-")).collect())
             .unwrap_or_default();
         if !pools.is_empty() {
@@ -499,37 +571,19 @@ pub async fn package_remove(c: &Component, log: &Log) -> R<Value> {
         }
     }
     let mut pkgs = c.packages();
-    if *c == Component::Docker {
+    if *c == Component::Docker && sys::platform().family == Family::Debian {
         pkgs.push("docker.io".into());
     }
-    let inst = installed_versions(&pkgs).await;
+    let inst = pkg::installed_versions(&pkgs).await;
     let targets: Vec<String> = pkgs.into_iter().filter(|p| inst.contains_key(p)).collect();
     if targets.is_empty() {
         return Err(format!("{} is not installed.", c.label()));
     }
-    let _guard = HoldServices::on(*c != Component::Docker);
+    let _guard = pkg::hold_services(*c != Component::Docker);
     // remove, never purge (configuration and data stay), never autoremove
-    let mut args: Vec<&str> = vec!["remove"];
-    args.extend(targets.iter().map(String::as_str));
-    apt(&args).stream_ok(log).await?;
-    Ok(json!({ "component": c, "removed": targets }))
-}
-
-#[cfg(test)]
-mod pkg_tests {
-    use super::*;
-
-    #[test]
-    fn dpkg_and_policy() {
-        let d = parse_dpkg("nginx\tii \t1.30.8-1~jammy\nphp8.3-fpm\tii \t8.3.37-2+ubuntu22.04.1+deb.sury.org+1\nmariadb-server\trc \t1:10.6.23\npure-ftpd\tun \t\n");
-        assert_eq!(d.get("nginx").map(String::as_str), Some("1.30.8-1~jammy"));
-        assert!(d.contains_key("php8.3-fpm"));
-        assert!(!d.contains_key("mariadb-server"));
-        assert!(!d.contains_key("pure-ftpd"));
-        let p = parse_policy(
-            "nginx:\n  Installed: 1.30.8-1~jammy\n  Candidate: 1.30.9-1~jammy\n  Version table:\n *** 1.30.8-1~jammy 100\npostgresql:\n  Installed: (none)\n  Candidate: 14+238\n  Version table:\n",
-        );
-        assert_eq!(p["nginx"], (Some("1.30.8-1~jammy".into()), Some("1.30.9-1~jammy".into())));
-        assert_eq!(p["postgresql"], (None, Some("14+238".into())));
+    pkg::remove_locked(&targets, log).await?;
+    if matches!(c, Component::Php { .. }) {
+        php_changed().await;
     }
+    Ok(json!({ "component": c, "removed": targets }))
 }

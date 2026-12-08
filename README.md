@@ -23,7 +23,18 @@ Dockhand). Multi-tenant dengan RBAC per fitur dan kuota.
 
 ## Instalasi
 
-Server baru dengan **Ubuntu 22.04 / 24.04 atau Debian 12 (x86_64)**, sebagai root. Satu perintah mengunduh rilis terbaru dari
+Server baru (x86_64) dengan salah satu sistem berikut, sebagai root:
+
+| Distribusi | Versi |
+|---|---|
+| Ubuntu | 22.04, 24.04 |
+| Debian | 12 |
+| Rocky Linux, AlmaLinux, RHEL | 8, 9, 10 (RHEL: sistem harus terdaftar, `subscription-manager register`) |
+| CentOS Stream | 9, 10 |
+| Arch Linux | rolling (hanya repositori resmi) |
+
+Perbedaan per keluarga (paket, PHP, firewall ufw/firewalld, SELinux): [docs/PLATFORMS.md](docs/PLATFORMS.md).
+Satu perintah mengunduh rilis terbaru dari
 [Releases](https://github.com/rznurrochman/neximus-cockpit/releases), memeriksa checksum, lalu menjalankan installer:
 
 ```bash
@@ -39,11 +50,16 @@ sudo bash get.sh --admin-user andi
 ```
 
 - Panel terbuka di `https://IP-SERVER:7843/`. Password admin ditanyakan di terminal; bila tidak ada terminal (misalnya lewat
-  `curl | bash` tanpa TTY), password dibuat otomatis dan disimpan di `/root/cockpit-admin-password.txt`.
+  `curl | bash` tanpa TTY), password dibuat otomatis dan disimpan di `/root/neximus-admin-password.txt`.
 - Opsi lain diteruskan ke `scripts/install.sh` (`--panel-port`, `--php "8.3 8.2"`, `--with-postgresql`, `--yes`,
   `--dry-run`, ...). Opsi milik `get.sh`: `--version v0.1.0`, `--dir /opt/neximus-cockpit`, `--download-only`.
 - **Update:** jalankan perintah yang sama lagi. Rilis disimpan di `/opt/neximus-cockpit/releases/` (tiga terakhir).
-- Manual: unduh `cockpit-<versi>-x86_64.tar.gz` dari Releases, ekstrak, lalu `sudo ./scripts/install.sh --admin-user andi`.
+  Server dari rilis 0.1 (nama `cockpit.service`, `/etc/cockpit`, user `cockpit`) dipindah otomatis ke nama `neximus-*`
+  (bentrok dengan web console bawaan RHEL); lihat dulu rencananya dengan `sudo ./scripts/install.sh --rename-only --dry-run`
+  ([docs/INSTALL.md](docs/INSTALL.md), "Upgrading from 0.1").
+- Rocky/Alma/RHEL 8: installer menawarkan pindah ke cgroup v2 (dengan `--yes` langsung dilakukan) dan di akhir menampilkan
+  **REBOOT NEEDED**: reboot server sekali setelah instalasi.
+- Manual: unduh `neximus-<versi>-x86_64.tar.gz` dari Releases, ekstrak, lalu `sudo ./scripts/install.sh --admin-user andi`.
   Detail lengkap: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Struktur
@@ -51,8 +67,8 @@ sudo bash get.sh --admin-user andi
 ```
 backend/            Cargo workspace
   crates/proto      kontrak api↔agent, validasi, template nginx/PHP-FPM
-  crates/agent      cockpit-agent (root, Unix socket)
-  crates/api        cockpit (web API + SPA tertanam)
+  crates/agent      neximus-agent (root, Unix socket)
+  crates/api        neximus (web API + SPA tertanam)
 frontend/           SvelteKit SPA
 scripts/            install.sh, migrate-aapanel.sh, build-release.sh
 packaging/systemd/  unit systemd
@@ -74,7 +90,7 @@ cargo run -p cockpit-api -- serve       # http://127.0.0.1:7800
 cd frontend && npm run dev              # Vite dengan proxy /api ke :7800
 ```
 
-Rilis untuk server (glibc Ubuntu 22.04): `scripts/build-release.sh`, lalu `scripts/publish-release.sh` untuk menerbitkannya
+Rilis untuk server (satu binary untuk semua distro, glibc 2.28 / EL8): `scripts/build-release.sh`, lalu `scripts/publish-release.sh` untuk menerbitkannya
 sebagai GitHub Release (naikkan dulu `version` di `backend/Cargo.toml`). Instalasi: `docs/INSTALL.md`. Migrasi dari
 aaPanel: langkah-langkah di awal `scripts/migrate-aapanel.sh`.
 

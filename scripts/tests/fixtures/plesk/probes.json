@@ -1,0 +1,7 @@
+{
+ "/var/www/vhosts/example.com/httpdocs": "@@NX size\n120\n@@NX markers\nwp-config.php\nindex.php\n.htaccess\n@@NX base_markers\nwp-config.php\nindex.php\n.htaccess\n@@NX htaccess\n## /.htaccess\nRewriteRule ^index\\.php$ - [L]\nRewriteRule . /index.php [L]\nphp_value upload_max_filesize 64M\n## /wp-content/uploads/.htaccess\nDeny from all\n@@NX nginx_extra\nlocation /legacy { return 301 /new; }\nclient_max_body_size 64m;\n@@NX apache_extra\n\n@@NX server_names\n\tserver_name example.com;\n\tserver_name www.example.com;\n\tserver_name example.org;\n\tserver_name www.example.org;\n\tserver_name ipv4.example.com;\n\tserver_name example.com;\n@@NX end\n",
+ "/var/www/vhosts/example.com/shop.example.net/public": "@@NX size\n45\n@@NX markers\nindex.php\n.htaccess\n@@NX base_markers\nartisan\ncomposer.json\n@@NX htaccess\n## /.htaccess\nOptions -MultiViews -Indexes\nRewriteRule ^ index.php [L]\nRewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n@@NX nginx_extra\n\n@@NX apache_extra\n## vhost.conf\n<Directory /var/www/vhosts/example.com/shop.example.net>\n@@NX server_names\n@@NX end\n",
+ "/var/www/vhosts/example.com/blog.example.com": "@@NX size\n3\n@@NX markers\nindex.php\n@@NX end\n",
+ "/var/www/vhosts/example.com/static.example.com": "@@NX size\n1\n@@NX markers\nindex.html\n@@NX end\n",
+ "/var/www/vhosts/other.example.net/httpdocs": "@@NX size\n2\n@@NX markers\nindex.php\n@@NX end\n"
+}

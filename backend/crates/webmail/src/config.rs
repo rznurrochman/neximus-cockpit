@@ -1,8 +1,10 @@
-//! `/etc/cockpit/webmail.toml` (every key optional).
+//! `/etc/neximus/webmail.toml` (every key optional).
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PATH: &str = "/etc/cockpit/webmail.toml";
+pub const DEFAULT_PATH: &str = "/etc/neximus/webmail.toml";
+/// System user of the service (owns the state folder; systemd unit neximus-webmail.service).
+pub const SERVICE_USER: &str = "neximus-webmail";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -32,7 +34,7 @@ impl Default for Config {
             max_upload_mb: 25,
             session_idle_minutes: 120,
             remember_days: 14,
-            state_dir: PathBuf::from("/var/lib/cockpit-webmail"),
+            state_dir: PathBuf::from("/var/lib/neximus-webmail"),
         }
     }
 }

@@ -4,6 +4,7 @@
 use crate::cmd::{cmd, is_active};
 use crate::fsx;
 use crate::sys::{self, R};
+use cockpit_proto::platform;
 use cockpit_proto::render::{self, Ctx};
 use cockpit_proto::{paths, Engine, LogKind, ProxySpec, SiteKind, SiteSpec};
 use serde_json::{json, Value};
@@ -185,7 +186,7 @@ async fn panel_cert() -> R<()> {
     let host = sys::hostname();
     cmd("openssl")
         .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj"])
-        .arg(format!("/CN={}", if host.is_empty() { "cockpit" } else { &host }))
+        .arg(format!("/CN={}", if host.is_empty() { "neximus" } else { &host }))
         .arg("-keyout")
         .arg(dir.join("privkey.pem"))
         .arg("-out")
@@ -211,21 +212,76 @@ fn cert_present(tls: &cockpit_proto::Tls) -> R<()> {
     Ok(())
 }
 
-/// Installed PHP-FPM versions ("8.3", ...).
-pub fn php_installed() -> Vec<String> {
+/// Installed PHP-FPM builds of the host's layout (sys::php_slots, synchronous): Debian /usr/sbin/php-fpm<v>, Remi
+/// /opt/remi/php<XY>/root/usr/sbin/php-fpm, Arch /usr/bin/php-fpm(-legacy) with the version its CLI reports (cached
+/// per binary until the package changes it).
+fn php_slots() -> Vec<platform::PhpSlot> {
+    php_slots_in(Path::new("/"), &sys::platform().php_with(vec![]), arch_slot_version)
+}
+
+/// `php_slots` on a file tree (`root` = "/" on a server, a fixture in tests); `version_of` asks an Arch CLI.
+fn php_slots_in(root: &Path, layout: &platform::PhpLayout, version_of: impl Fn(&str) -> Option<String>) -> Vec<platform::PhpSlot> {
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("/usr/sbin") {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(v) = n.strip_prefix("php-fpm") {
-                if cockpit_proto::validate::php_version(v).is_ok() {
-                    out.push(v.to_string());
+    let Ok(rd) = std::fs::read_dir(root.join(layout.probe_dir().trim_start_matches('/'))) else { return out };
+    let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    for n in names {
+        let Some(mut slot) = layout.slot_from_entry(&n) else { continue };
+        match layout.kind {
+            platform::PhpKind::Sury => {}
+            platform::PhpKind::RemiScl => {
+                if !root.join(format!("{}/{n}/root/usr/sbin/php-fpm", layout.probe_dir().trim_start_matches('/'))).exists() {
+                    continue;
+                }
+            }
+            platform::PhpKind::Arch => {
+                let Some(b) = layout.resolve(&slot.id) else { continue };
+                match version_of(&b.cli_bin()) {
+                    Some(v) => slot.version = v,
+                    None => continue,
                 }
             }
         }
+        out.push(slot);
     }
-    out.sort();
     out
+}
+
+/// x.y of an Arch slot's CLI (`php -n -r`), cached by the binary's modification time.
+fn arch_slot_version(cli: &str) -> Option<String> {
+    static CACHE: std::sync::Mutex<Vec<(String, std::time::SystemTime, String)>> = std::sync::Mutex::new(Vec::new());
+    let mtime = std::fs::metadata(cli).and_then(|m| m.modified()).ok()?;
+    if let Ok(c) = CACHE.lock() {
+        if let Some((_, _, v)) = c.iter().find(|(p, t, _)| p == cli && *t == mtime) {
+            return Some(v.clone());
+        }
+    }
+    let o = std::process::Command::new(cli).args(["-n", "-r", platform::PHP_VERSION_SNIPPET]).env_clear().env("PATH", crate::cmd::PATH).output().ok()?;
+    let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    if !o.status.success() || cockpit_proto::validate::php_version(&v).is_err() {
+        return None;
+    }
+    if let Ok(mut c) = CACHE.lock() {
+        c.retain(|(p, _, _)| p != cli);
+        c.push((cli.to_string(), mtime, v.clone()));
+    }
+    Some(v)
+}
+
+/// Installed PHP-FPM versions ("8.3", ...). Also publishes the slots process-wide (paths, units and packages of
+/// the host resolve through them on Arch).
+pub fn php_installed() -> Vec<String> {
+    let slots = php_slots();
+    platform::set_host_php_slots(slots.clone());
+    let mut out: Vec<String> = slots.into_iter().map(|s| s.version).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// This host's build of an installed version.
+fn php_build(v: &str) -> Option<platform::PhpBuild> {
+    platform::host_php().resolve(v)
 }
 
 /// Pool files of a site in every PHP version.
@@ -234,7 +290,7 @@ fn pools_of(name: &str) -> Vec<(String, PathBuf)> {
 }
 
 async fn php_reload(v: &str) -> R<()> {
-    let unit = format!("php{v}-fpm");
+    let unit = php_build(v).map(|b| b.unit()).unwrap_or_else(|| format!("php{v}-fpm"));
     if is_active(&unit).await {
         cmd("systemctl").args(["reload", &unit]).ok().await.map_err(|e| format!("{unit} did not reload: {e}"))?;
     } else {
@@ -258,12 +314,19 @@ async fn php_apply(site: &SiteSpec, want: Option<(&str, String)>) -> R<()> {
     }
     if let Some((v, text)) = &want {
         let p = PathBuf::from(paths::php_pool_file(v, &site.name));
-        if !Path::new(&format!("/usr/sbin/php-fpm{v}")).exists() {
-            return Err(format!("PHP {v} is not installed. Install it first (System → Packages)."));
+        let fpm = match php_build(v) {
+            Some(b) if Path::new(&b.fpm_bin()).exists() => b.fpm_bin(),
+            _ => return Err(format!("PHP {v} is not installed. Install it first (System → Packages).")),
+        };
+        if let Some(b) = php_build(v).filter(|b| b.kind != platform::PhpKind::Sury) {
+            // the sites' sockets live in /run/php (Debian's php-fpm creates it; Remi and Arch do not); ensure_dir labels
+            // it for SELinux (httpd_var_run_t)
+            let _ = fsx::ensure_dir(Path::new(&paths::php_socket(&site.name)).parent().unwrap_or(Path::new("/run/php")), 0o755, None);
+            crate::php::selinux_jit_off(&b);
         }
         saved.push((p.clone(), fsx::read_opt(&p)));
         fsx::write_atomic(&p, text.as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
-        let t = cmd(&format!("/usr/sbin/php-fpm{v}")).arg("-t").output().await?;
+        let t = cmd(&fpm).arg("-t").output().await?;
         if !t.ok() {
             for (p, b) in &saved {
                 match b {
@@ -426,12 +489,26 @@ pub async fn read_log(owner: &str, site: &str, kind: LogKind, lines: u32, source
     Ok(json!({ "text": text }))
 }
 
+/// Installed and offered PHP versions (`Op::PhpVersions`). Debian: the static lists, as before the port. RHEL: the
+/// versions Remi builds; Arch: the php / php-legacy slots with their real versions (both probed in the background,
+/// cached for hours; the first answer after a start may still be the static list / the installed slots).
 pub fn php_versions() -> Value {
+    let installed = php_installed();
+    crate::php::ensure_default_cli(&installed);
+    let layout = platform::host_php();
+    if layout.kind != platform::PhpKind::Sury {
+        crate::php::spawn_repo_refresh();
+    }
+    let lsphp_available: &[&str] = if sys::platform().supports(platform::Feature::Lsphp) { cockpit_proto::php::LSPHP_VERSIONS } else { &[] };
     json!({
-        "installed": php_installed(),
-        "available": cockpit_proto::php::PHP_VERSIONS,
+        "cli_default": crate::php::cli_default_version(&installed),
+        "installed": installed,
+        "available": layout.offered_versions(),
         "lsphp": crate::engines::lsphp_installed(),
-        "lsphp_available": cockpit_proto::php::LSPHP_VERSIONS,
+        "lsphp_available": lsphp_available,
+        "layout": layout.kind,
+        // Arch: which slot ("current" / "legacy") carries a version
+        "slots": layout.slots.iter().chain(layout.repo.iter()).map(|s| json!({"id": s.id, "version": s.version, "installed": layout.slots.contains(s)})).collect::<Vec<_>>(),
     })
 }
 
@@ -452,6 +529,51 @@ mod tests {
         assert_eq!(parse_web_user("user www-data;\nworker_processes auto;\nevents {}\n").as_deref(), Some("www-data"));
         assert_eq!(parse_web_user("user  nginx nginx;\n").as_deref(), Some("nginx"));
         assert_eq!(parse_web_user("events {}\n"), None);
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+
+    /// Installed builds per family, from file trees laid out like the real packages (ondrej php8.3-fpm; Remi
+    /// php83-php-fpm + php82-php-fpm and the unrelated /opt/remi/libzip seen on Rocky 9; Arch php-fpm +
+    /// php-legacy-fpm, where /usr/sbin is a link to /usr/bin).
+    #[test]
+    fn php_slots_per_family() {
+        use cockpit_proto::platform::{Family, Platform, PhpSlot};
+        let slot = |id: &str, v: &str| PhpSlot { id: id.into(), version: v.into() };
+        let d = crate::testutil::tempdir("slots-deb");
+        for f in ["usr/sbin/php-fpm8.3", "usr/sbin/php-fpm7.4", "usr/sbin/php-fpm", "usr/sbin/nginx"] {
+            touch(&d, f);
+        }
+        let deb = Platform::generic(Family::Debian).php_with(vec![]);
+        assert_eq!(php_slots_in(&d, &deb, |_| None), [slot("7.4", "7.4"), slot("8.3", "8.3")]);
+
+        let r = crate::testutil::tempdir("slots-remi");
+        for f in ["opt/remi/php83/root/usr/sbin/php-fpm", "opt/remi/php82/root/usr/sbin/php-fpm", "opt/remi/php81/root/usr/bin/php", "opt/remi/libzip/lib64/libzip.so"] {
+            touch(&r, f);
+        }
+        let remi = Platform::generic(Family::Rhel).php_with(vec![]);
+        assert_eq!(php_slots_in(&r, &remi, |_| None), [slot("8.2", "8.2"), slot("8.3", "8.3")], "CLI-only php81 is not an FPM build");
+
+        let a = crate::testutil::tempdir("slots-arch");
+        for f in ["usr/bin/php-fpm", "usr/bin/php-fpm-legacy", "usr/bin/php", "usr/bin/php-legacy", "usr/bin/php-config"] {
+            touch(&a, f);
+        }
+        let arch = Platform::generic(Family::Arch).php_with(vec![]);
+        // what `php -n -r` printed on archlinux (php 8.5.13, php-legacy 8.3.37)
+        let ask = |cli: &str| match cli {
+            "/usr/bin/php" => Some("8.5".to_string()),
+            "/usr/bin/php-legacy" => Some("8.3".to_string()),
+            _ => None,
+        };
+        assert_eq!(php_slots_in(&a, &arch, ask), [slot("current", "8.5"), slot("legacy", "8.3")]);
+        assert_eq!(php_slots_in(&a, &arch, |_| None), [], "a CLI that does not answer is not a slot");
+        for x in [d, r, a] {
+            let _ = std::fs::remove_dir_all(x);
+        }
     }
 }
 
@@ -516,7 +638,7 @@ pub async fn panel_domain_apply(domain: Option<&str>, cert: Option<&str>, user: 
     Ok(json!({ "domain": domain, "https": cert.is_some(), "basic_auth": user.is_some(), "waf": waf }))
 }
 
-// ---- webmail hosts (phase 6): http/30-webmail-<host>.conf → cockpit-webmail on 127.0.0.1:7810
+// ---- webmail hosts (phase 6): http/30-webmail-<host>.conf → neximus-webmail on 127.0.0.1:7810
 
 pub async fn webmail_apply(domain: &str, cert: Option<&str>, waf: bool, upload_mb: u32) -> R<Value> {
     let _g = LOCK.lock().await;

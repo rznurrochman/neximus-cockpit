@@ -339,8 +339,33 @@ async fn add_domain(State(state): State<AppState>, user: CurrentUser, Json(b): J
         .call(&user.username, Op::MailDomainUpsert { domain: domain.clone(), active: b.active.unwrap_or(true), mailbox_quota_mb: b.mailbox_quota_mb.unwrap_or(5120), quota_mb: b.quota_mb.unwrap_or(10240) })
         .await?;
     sqlx::query("INSERT INTO mail_domains (domain, owner_id, created_at) VALUES (?, ?, ?)").bind(&domain).bind(owner_id).bind(crate::util::now()).execute(&state.db).await?;
+    sync_sender_policy(&state).await;
     auth::audit(&state, Some(&user), "mail.domain_add", &domain, "", "").await;
     Ok(Json(json!({"domain": domain})))
+}
+
+/// Security review M2: every owner's mail domains to the agent (rspamd signs a tenant's local mail only for its own
+/// domains; postfix's sender check and rspamd's DKIM policy are made sure of too). Never fails the caller.
+pub async fn sync_sender_policy(state: &AppState) {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT u.username, m.domain FROM mail_domains m JOIN users u ON u.id = m.owner_id ORDER BY u.username, m.domain").fetch_all(&state.db).await.unwrap_or_default();
+    let mut senders: Vec<(String, Vec<String>)> = Vec::new();
+    for (u, d) in rows {
+        if cockpit_proto::validate::username(&u).is_err() || cockpit_proto::validate::domain(&d).is_err() {
+            continue;
+        }
+        match senders.last_mut() {
+            Some((lu, ds)) if *lu == u => ds.push(d),
+            _ => senders.push((u, vec![d])),
+        }
+    }
+    match state.agent.call("system", Op::MailSenderPolicy { senders: Some(senders) }).await {
+        Ok(v) if v["changed"].as_array().is_some_and(|c| !c.is_empty()) => {
+            auth::audit(state, None, "mail.sender_policy", "", &v["changed"].to_string(), "").await;
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("mail sender policy: {}", e.message),
+    }
 }
 
 async fn update_domain(State(state): State<AppState>, user: CurrentUser, Path(domain): Path<String>, Json(b): Json<DomainBody>) -> AppResult<StatusCode> {
@@ -367,6 +392,7 @@ async fn update_domain(State(state): State<AppState>, user: CurrentUser, Path(do
                 .bind(crate::util::now())
                 .execute(&state.db)
                 .await?;
+            sync_sender_policy(&state).await;
         }
     }
     auth::audit(&state, Some(&user), "mail.domain_update", &domain, "", "").await;
@@ -381,6 +407,7 @@ async fn remove_domain(State(state): State<AppState>, user: CurrentUser, Path(do
     }
     state.agent.call(&user.username, Op::MailDomainDelete { domain: domain.clone() }).await?;
     sqlx::query("DELETE FROM mail_domains WHERE domain = ?").bind(&domain).execute(&state.db).await?;
+    sync_sender_policy(&state).await;
     auth::audit(&state, Some(&user), "mail.domain_delete", &domain, "", "").await;
     Ok(StatusCode::NO_CONTENT)
 }

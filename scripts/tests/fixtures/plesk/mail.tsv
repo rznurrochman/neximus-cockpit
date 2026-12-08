@@ -1,0 +1,5 @@
+id	mail_name	dom_id	postbox	mail_group	autoresponder	mbox_quota	description	account_id
+1	info	1	true	false	false	-1	Info Desk	30
+2	sales	1	true	true	true	104857600		30
+3	fwd	1	false	true	false	-1		30
+4	team	6	true	false	false	5000000		30

@@ -203,6 +203,15 @@ async fn message_count(mailbox: &str) -> R<u64> {
     Ok(mo::parse_mailbox_messages(&o.stdout))
 }
 
+/// The mailbox's home folder as dovecot resolves it (`doveadm user -f home`), only when it is inside the vmail
+/// folder of the panel.
+async fn mailbox_home(mailbox: &str) -> Option<std::path::PathBuf> {
+    let o = cmd("doveadm").args(["user", "-f", "home", mailbox]).timeout(60).output().await.ok()?;
+    let home = std::path::PathBuf::from(o.stdout.trim());
+    let vmail = std::path::PathBuf::from(crate::config::load().vmail_dir);
+    (o.ok() && home.is_absolute() && home.starts_with(&vmail) && home != vmail).then_some(home)
+}
+
 pub async fn import(mailbox: &str, src: &ImportSource, log: &Log) -> R<Value> {
     src.check()?;
     cockpit_proto::validate::email(mailbox)?;
@@ -217,13 +226,15 @@ pub async fn import(mailbox: &str, src: &ImportSource, log: &Log) -> R<Value> {
         let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b));
         hex::encode(b)
     };
-    let dir = Path::new("/run").join(format!("cockpit-import-{rnd}"));
+    let dir = Path::new("/run").join(format!("neximus-import-{rnd}"));
     fsx::ensure_dir(&dir, 0o700, Some((0, 0))).map_err(|e| e.to_string())?;
     let _guard = TempDir(dir.clone());
     let (uf, pf, cf) = (dir.join("user"), dir.join("pass"), dir.join("dovecot.conf"));
     fsx::write_atomic(&uf, src.username.as_bytes(), 0o600, Some((0, 0))).map_err(|e| e.to_string())?;
     fsx::write_atomic(&pf, src.password.as_bytes(), 0o600, Some((0, 0))).map_err(|e| e.to_string())?;
-    let conf = mo::imapc_config(DOVECOT_CONF, src, &uf.to_string_lossy(), &pf.to_string_lossy());
+    let p = crate::sys::platform();
+    let host = mo::ImapcHost { ca_dir: p.ca_dir(), ca_file: p.ca_bundle(), dovecot24: crate::mail::dovecot24().await };
+    let conf = mo::imapc_config(DOVECOT_CONF, src, &uf.to_string_lossy(), &pf.to_string_lossy(), &host);
     fsx::write_atomic(&cf, conf.as_bytes(), 0o600, Some((0, 0))).map_err(|e| e.to_string())?;
     log.line(format!("copying from {}:{} (this can take a long time for big mailboxes)…", src.host, src.port));
     let o = cmd("doveadm").arg("-c").arg(&cf).args(["import", "-s", "-u", mailbox, "imapc:", "", "ALL"]).timeout(12 * 3600).output().await?;
@@ -234,6 +245,10 @@ pub async fn import(mailbox: &str, src: &ImportSource, log: &Log) -> R<Value> {
     if !o.ok() {
         let msg = mo::redact(&o.message(), &secrets);
         return Err(format!("The import failed: {msg}"));
+    }
+    // SELinux (RHEL): the imported messages live in the mailbox's Maildir (mail_spool_t); no-op elsewhere
+    if let Some(home) = mailbox_home(mailbox).await {
+        crate::selinux::relabel(&home).await;
     }
     let after = message_count(mailbox).await.unwrap_or(before);
     log.line(format!("{mailbox}: {after} message(s) after the import"));

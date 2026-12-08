@@ -164,7 +164,7 @@ async fn sources(State(state): State<AppState>, user: CurrentUser) -> AppResult<
             let available = info["journal"][&name].as_bool().unwrap_or(false);
             out.push(json!({"id": format!("journal:{name}"), "kind": "journal", "label": name, "group": "services", "available": available, "size": null}));
         }
-        for (id, path, label) in logs::FILES {
+        for (id, path, label) in logs::files() {
             let size = info["files"][*id].as_u64();
             out.push(json!({"id": format!("file:{id}"), "kind": "file", "label": label, "path": path, "group": "files", "available": size.is_some(), "size": size}));
         }

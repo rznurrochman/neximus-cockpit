@@ -7,7 +7,7 @@ use serde_json::Value;
 #[path = "extras/apps.rs"]
 mod apps;
 #[path = "extras/mailx.rs"]
-mod mailx;
+pub mod mailx;
 #[path = "extras/traffic.rs"]
 mod traffic;
 

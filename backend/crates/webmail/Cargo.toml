@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "cockpit-webmail"
+name = "neximus-webmail"
 path = "src/main.rs"
 
 [dependencies]

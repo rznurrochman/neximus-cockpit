@@ -779,7 +779,7 @@ pub fn parse_my_slow(text: &str, limit: usize) -> Vec<SlowEntry> {
 }
 
 /// PostgreSQL server log (`log_min_duration_statement`) → entries, newest first. Expects Debian's prefix
-/// `%m [%p] %q%u@%d `.
+/// `%m [%p] %q%u@%d ` or PostgreSQL's default `%m [%p] ` (RHEL log files, Arch journal: no user/database).
 pub fn parse_pg_slow(text: &str, limit: usize) -> Vec<SlowEntry> {
     let mut out: Vec<SlowEntry> = Vec::new();
     let mut cur: Option<SlowEntry> = None;
@@ -930,12 +930,23 @@ pub struct UfwRule {
 
 /// Rules to add (sources) and rule numbers to delete (highest first) so that exactly `wanted` may reach
 /// `port`/tcp through rules tagged `tag`. Rules without the tag are never touched.
+/// Is a ufw rule comment the panel's `tag` ("neximus-db-mariadb"), or the same tag as release 0.1 wrote it
+/// ("cockpit-db-mariadb")? Rules tagged before the upgrade stay the panel's: read both, write only the new one.
+pub fn is_tagged(comment: Option<&str>, tag: &str) -> bool {
+    let Some(c) = comment else { return false };
+    c == tag
+        || tag
+            .strip_prefix(crate::paths::OS_PREFIX)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|rest| c == crate::paths::legacy_os_name(rest))
+}
+
 pub fn ufw_diff(rules: &[UfwRule], wanted: &[String], port: u16, tag: &str) -> (Vec<String>, Vec<u32>) {
     let port_to = format!("{port}/tcp");
     let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut delete = Vec::new();
     for r in rules {
-        if r.comment.as_deref() != Some(tag) {
+        if !is_tagged(r.comment.as_deref(), tag) {
             continue;
         }
         let to = r.to.trim_end_matches(" (v6)").trim();
@@ -1179,8 +1190,24 @@ mod tests {
             ]),
             Some("/etc/mysql/mariadb.conf.d".into())
         );
+        // RHEL (rpm.mariadb.org MariaDB-server) and Arch (mariadb): /etc/my.cnf → /etc/my.cnf.d, no trailing slash
+        assert_eq!(
+            last_includedir(&[("/etc/my.cnf".into(), "[client-server]\n\n#\n# include *.cnf from the config directory\n#\n!includedir /etc/my.cnf.d\n\n".into())]),
+            Some("/etc/my.cnf.d".into())
+        );
         assert_eq!(last_includedir(&[("a".into(), "[mysqld]\n".into())]), None);
         assert_eq!(includes("!include /etc/mysql/mariadb.cnf\n!includedir /x\n"), vec!["/etc/mysql/mariadb.cnf"]);
+    }
+
+    #[test]
+    fn pg_slow_default_prefix() {
+        // RHEL data/log/postgresql-Mon.log and Arch `journalctl -u postgresql -o cat` (recorded 2026-12-07)
+        let t = "2026-12-07 12:41:21.239 UTC [1945] LOG:  duration: 201.816 ms  statement: SELECT pg_sleep(0.2), 'wp7-slow-marker'\n2026-12-07 12:41:22.000 UTC [1945] LOG:  checkpoint starting: time\n";
+        let e = parse_pg_slow(t, 10);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].user.as_deref(), e[0].db.as_deref()), (None, None));
+        assert_eq!(e[0].time_text.as_deref(), Some("2026-12-07 12:41:21.239 UTC"));
+        assert_eq!(e[0].sql, "SELECT pg_sleep(0.2), 'wp7-slow-marker'");
     }
 
     #[test]
@@ -1236,11 +1263,14 @@ mod tests {
 
     #[test]
     fn ufw_reconcile() {
-        let tag = "cockpit-db-mariadb";
+        let tag = "neximus-db-mariadb";
+        assert!(is_tagged(Some("cockpit-db-mariadb"), tag) && is_tagged(Some(tag), tag));
+        assert!(!is_tagged(Some("cockpit-db-postgres"), tag) && !is_tagged(Some("mine"), tag) && !is_tagged(None, tag));
+        // a rule tagged by release 0.1 (rule 6) is still the panel's: reconciled like the new ones
         let rules = vec![
             UfwRule { number: 1, to: "22/tcp".into(), from: "Anywhere".into(), comment: None },
             UfwRule { number: 5, to: "3306/tcp".into(), from: "203.0.113.7".into(), comment: Some(tag.into()) },
-            UfwRule { number: 6, to: "3306/tcp".into(), from: "198.51.100.0/24".into(), comment: Some(tag.into()) },
+            UfwRule { number: 6, to: "3306/tcp".into(), from: "198.51.100.0/24".into(), comment: Some("cockpit-db-mariadb".into()) },
             UfwRule { number: 7, to: "3306/tcp".into(), from: "10.9.9.9".into(), comment: Some("mine".into()) },
             UfwRule { number: 9, to: "3306/tcp (v6)".into(), from: "2001:db8::1".into(), comment: Some(tag.into()) },
         ];

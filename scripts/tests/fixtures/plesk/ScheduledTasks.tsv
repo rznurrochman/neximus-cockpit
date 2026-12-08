@@ -1,0 +1,7 @@
+id	sysUserId	sysUserLogin	isActive	type	command	arguments	description	minute	hour	dayOfMonth	month	dayOfWeek
+1	10	exampleftp	1	exec	/opt/plesk/php/8.3/bin/php /var/www/vhosts/example.com/httpdocs/wp-cron.php		WordPress cron	*/5	*	*	*	*
+2	10	exampleftp	1	exec	/usr/bin/php /httpdocs/cron/run.php --quiet			0	3	*	*	*
+3	10	exampleftp	1	http	https://example.com/cron		ping	0	*	*	*	*
+4	0	root	1	exec	/usr/local/bin/server-backup.sh		backup	30	2	*	*	*
+5	12	shopftp	0	exec	cd /var/www/vhosts/example.com/shop.example.net && /opt/plesk/php/7.4/bin/php artisan schedule:run		Laravel	*	*	*	*	*
+6	10	exampleftp	1	exec	/var/www/vhosts/example.com/private/backup.sh		private script	15	1	*	*	0

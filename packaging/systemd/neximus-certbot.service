@@ -1,0 +1,11 @@
+[Unit]
+Description=Neximus Cockpit: renew Let's Encrypt certificates (certbot renew)
+Documentation=https://eff-certbot.readthedocs.io/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# certbot from the distro (/usr/bin) or from pip (/usr/local/bin): found through PATH; deploy hooks reload nginx
+ExecStart=/usr/bin/env certbot -q renew
+PrivateTmp=yes

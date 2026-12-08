@@ -26,7 +26,7 @@ export type AppForm = {
 export const RESERVED_ENV = ['PORT', 'HOST', 'SOCKET', 'HOME', 'PATH', 'USER', 'LOGNAME', 'SHELL'];
 
 /** where a socket-mode app listens (docs/API.md "App port watchdog and Unix-socket mode") */
-export const appSocketPath = (site: string) => `/run/cockpit-apps/${site}/app.sock`;
+export const appSocketPath = (site: string) => `/run/neximus-apps/${site}/app.sock`;
 
 /** one-line examples of listening on $SOCKET */
 export function socketExample(r: AppRuntime): string {

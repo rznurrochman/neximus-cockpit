@@ -51,8 +51,20 @@ pub async fn handle(op: Op, log: Log) -> R<Answer> {
     let v = match op {
         Op::Ping => json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") }),
         Op::Inventory => services::inventory().await?,
-        Op::ServiceStatus { services: s } => services::status(&s).await?,
-        Op::ServiceAction { service, verb } => services::action(&service, verb).await?,
+        Op::Platform => json!(crate::sys::platform_info().await),
+        // logical service names (API/UI) are mapped to this host's units and answered under the logical name
+        // (Debian: every name is its own unit, the answer is unchanged)
+        Op::ServiceStatus { services: s } => {
+            let units: Vec<String> = s.iter().map(|n| crate::sys::unit(n)).collect();
+            let mut v = services::status(&units).await?;
+            relabel_services(&mut v, &s);
+            v
+        }
+        Op::ServiceAction { service, verb } => {
+            let mut v = services::action(&crate::sys::unit(&service), verb).await?;
+            v["service"] = json!(service);
+            v
+        }
         Op::PackageInstall { component } => services::install(&component, &log).await?,
         Op::SystemUpdate { upgrade } => services::update(upgrade, &log).await?,
 
@@ -88,6 +100,9 @@ pub async fn handle(op: Op, log: Log) -> R<Answer> {
         Op::FsDelete { owner, paths } => files::delete(&owner, paths).await?,
         Op::FsRename { owner, from, to } => files::rename(&owner, &from, &to).await?,
         Op::ContainerMountFs { container, path, action } => cfiles::mount_fs(&container, &path, action).await?,
+        Op::DockerBindsCheck { owner, sources } => crate::dockerbinds::check(owner, sources).await?,
+        Op::DockerMountsVerify { owner, container } => crate::dockerbinds::verify(&owner, &container).await?,
+        Op::ContainerExtract { container, archive, dest, uid, gid } => cfiles::extract(&container, &archive, &dest, uid, gid, &log).await?,
         Op::FsCopy { owner, from, to } => files::copy(&owner, &from, &to).await?,
         Op::FsChmod { owner, path, mode, recursive } => files::chmod(&owner, &path, &mode, recursive).await?,
         Op::FsOpen { owner, path, mode } => {
@@ -113,7 +128,8 @@ pub async fn handle(op: Op, log: Log) -> R<Answer> {
 
         Op::FirewallStatus => firewall::status().await?,
         Op::FirewallRule { action, port, proto, from, comment } => firewall::rule(action, &port, proto, from.as_deref(), comment.as_deref()).await?,
-        Op::FirewallDelete { number } => firewall::delete(number).await?,
+        // `id` is for the firewalld backend (WP5); ufw deletes by number as before
+        Op::FirewallDelete { number, id } => firewall::delete_rule(number, id.as_deref()).await?,
         Op::FirewallEnable { enabled } => firewall::enable(enabled).await?,
 
         Op::MailOverview => mail::overview().await?,
@@ -126,6 +142,7 @@ pub async fn handle(op: Op, log: Log) -> R<Answer> {
         Op::MailSetCert { cert, letsencrypt } => mail::set_cert(&cert, letsencrypt).await?,
         Op::MailTlsStatus => extras::mail_tls_status().await?,
         Op::MailDkim { domain, generate, force } => extras::mail_dkim(&domain, generate, force).await?,
+        Op::MailSenderPolicy { senders } => extras::mailx::sender_policy(senders).await?,
 
         Op::WafGlobalApply { waf } => security::waf_global_apply(&waf).await?,
         Op::WafLog { site, lines } => security::waf_log(site.as_deref(), lines).await?,
@@ -250,4 +267,44 @@ pub async fn handle(op: Op, log: Log) -> R<Answer> {
         Op::BotIpBlock { target, block } => crate::botops::ip_block(&target, block).await?,
     };
     Ok(Data(v))
+}
+
+/// services::status answered for units: give each row its logical name back (the unit stays in `unit`).
+fn relabel_services(v: &mut Value, logical: &[String]) {
+    let Some(rows) = v.as_array_mut() else { return };
+    for (row, name) in rows.iter_mut().zip(logical) {
+        if row["name"].as_str() != Some(name.as_str()) {
+            row["unit"] = row["name"].clone();
+            row["name"] = json!(name);
+            row["controllable"] = json!(cockpit_proto::controllable_service(name));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_rows_keep_logical_names() {
+        // Debian: units are the logical names, nothing changes
+        let mut v = json!([{ "name": "ufw", "active": "active", "enabled": true, "controllable": true }]);
+        let before = v.clone();
+        relabel_services(&mut v, &["ufw".to_string()]);
+        assert_eq!(v, before);
+        // RHEL-style answer for units
+        let mut v = json!([{ "name": "firewalld", "active": "active", "enabled": true, "controllable": false }, { "name": "crond", "active": "inactive", "enabled": false, "controllable": false }]);
+        relabel_services(&mut v, &["firewall".to_string(), "cron".to_string()]);
+        assert_eq!(v[0]["name"], "firewall");
+        assert_eq!(v[0]["unit"], "firewalld");
+        assert_eq!(v[0]["controllable"], true);
+        assert_eq!(v[1]["name"], "cron");
+        assert_eq!(v[1]["unit"], "crond");
+        // the generic Debian host of the tests maps the old name to itself
+        assert_eq!(crate::sys::unit("ufw"), "ufw");
+        assert_eq!(crate::sys::unit("firewall"), "ufw");
+        assert_eq!(crate::sys::unit("php8.3-fpm"), "php8.3-fpm");
+        assert_eq!(crate::sys::unit("something-else"), "something-else");
+        assert_eq!(crate::sys::logical("ufw.service"), "firewall");
+    }
 }

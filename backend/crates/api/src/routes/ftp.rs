@@ -145,7 +145,9 @@ async fn site_create(State(state): State<AppState>, user: CurrentUser, Path(id):
 async fn info(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
     user.require(Feature::Ftp)?;
     let host = crate::routes::admin::get_setting(&state, "public_ipv4").await;
-    Ok(Json(json!({"host": host, "port": 21, "passive_ports": "39000-40000"})))
+    // the range the installer opens in the firewall and the server's PassivePortRange (all families)
+    let (lo, hi) = cockpit_proto::platform::FTP_PASSIVE_PORTS;
+    Ok(Json(json!({"host": host, "port": 21, "passive_ports": format!("{lo}-{hi}")})))
 }
 
 #[derive(Deserialize)]

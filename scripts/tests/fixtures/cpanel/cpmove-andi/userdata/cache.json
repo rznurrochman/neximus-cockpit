@@ -1,0 +1,6 @@
+{"example.com":["andi","root","main","example.com","/home/andi/public_html","203.0.113.10:80","203.0.113.10:443","","1","ea-php81"],
+ "example.net":["andi","root","addon","examplenet.example.com","/home/andi/public_html/example.net","203.0.113.10:80","203.0.113.10:443","","1","inherit"],
+ "blog.example.com":["andi","root","sub","example.com","/home/andi/public_html/blog","203.0.113.10:80","203.0.113.10:443","","1","ea-php74"],
+ "static.example.com":["andi","root","sub","example.com","/home/andi/static","203.0.113.10:80","203.0.113.10:443","","1",""],
+ "app.example.com":["andi","root","sub","example.com","/home/andi/app/public","203.0.113.10:80","203.0.113.10:443","","1","ea-php83"],
+ "example.org":["andi","root","parked","example.com","/home/andi/public_html","203.0.113.10:80","203.0.113.10:443","","1","ea-php81"]}

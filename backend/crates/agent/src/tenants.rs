@@ -1,7 +1,8 @@
 //! Tenants' Linux users: cp-<username>, home /var/www/users/<username> (2750 cp-<u>:<web user>):
 //! the web server reads sites through the group, other tenants cannot enter.
+//! SELinux (RHEL): the home is relabeled after creation (sites/tmp rw for PHP, logs httpd_log_t; docs/SELINUX.md).
 use crate::cmd::cmd;
-use crate::fsx;
+use crate::fsx::{self, selinux};
 use crate::sys::{self, R};
 use crate::web;
 use cockpit_proto::paths;
@@ -14,7 +15,7 @@ pub async fn create(username: &str) -> R<Value> {
     if sys::user(&name).is_none() {
         cmd("useradd")
             .args(["--home-dir", &home, "--no-create-home", "--shell", "/bin/bash", "--user-group", "--comment"])
-            .arg(format!("cockpit tenant {username}"))
+            .arg(format!("neximus tenant {username}"))
             .arg(&name)
             .ok()
             .await
@@ -29,6 +30,8 @@ pub async fn create(username: &str) -> R<Value> {
     for (sub, mode, gid) in [("sites", 0o2750, web_gid), ("logs", 0o750, u.gid), ("tmp", 0o700, u.gid), ("backups", 0o750, u.gid)] {
         fsx::ensure_dir(&h.join(sub), mode, Some((u.uid, gid))).map_err(|e| format!("{home}/{sub}: {e}"))?;
     }
+    // new folders are labeled by ensure_dir; this also fixes a home that existed already (restore, migration)
+    selinux::relabel(h).await;
     Ok(json!({ "linux_user": name, "uid": u.uid, "gid": u.gid, "home": home }))
 }
 
@@ -37,7 +40,9 @@ pub async fn delete(username: &str, remove_files: bool) -> R<Value> {
     if sys::user(&name).is_some() {
         // processes of the user (terminals, cron runs) must end before userdel
         let _ = cmd("pkill").args(["-KILL", "-u", &name]).output().await;
-        let _ = fsx::remove_if_exists(&Path::new(paths::CRON_DIR).join(format!("cockpit-{name}")));
+        let _ = fsx::remove_if_exists(Path::new(&paths::cron_file(&name)));
+        // a cron file a 0.1 install wrote (the upgrade renames it; this is for one that slipped through)
+        let _ = fsx::remove_if_exists(&Path::new(paths::CRON_DIR).join(paths::legacy_os_name(&name)));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         cmd("userdel").arg(&name).ok().await.map_err(|e| format!("userdel {name}: {e}"))?;
     }

@@ -1,8 +1,13 @@
 //! Root-side file writes in system folders (/etc/nginx, /etc/php, /etc/cron.d...): atomic (temp + rename),
 //! explicit mode and owner. Never used inside tenant folders (see `files` for those).
+//! SELinux (RHEL): a rewritten file keeps the label of the one it replaces, a new folder gets the label the policy
+//! gives its path (selinux.rs); both are no-ops elsewhere.
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+/// SELinux labels (agent/src/selinux.rs); `crate::fsx::selinux::relabel` and `crate::selinux::relabel` are the same.
+pub(crate) use crate::selinux;
 
 fn tmp_of(path: &Path) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -23,6 +28,7 @@ pub fn write_atomic(path: &Path, content: &[u8], mode: u32, owner: Option<(u32, 
         if let Some((u, g)) = owner {
             std::os::unix::fs::fchown(&f, Some(u), Some(g))?;
         }
+        selinux::copy_label(path, &f);
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)
@@ -36,9 +42,28 @@ pub fn read_opt(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-/// Create a directory (and parents) and set its mode and owner.
+/// The outermost folder of `path` that does not exist yet (what create_dir_all will create first).
+fn first_missing(path: &Path) -> Option<PathBuf> {
+    let mut top = None;
+    let mut p = Some(path);
+    while let Some(x) = p {
+        if std::fs::symlink_metadata(x).is_ok() {
+            break;
+        }
+        top = Some(x.to_path_buf());
+        p = x.parent();
+    }
+    top
+}
+
+/// Create a directory (and parents) and set its mode and owner. Folders it creates get the SELinux label of their
+/// path (a new folder would otherwise take its parent's: /var/lib/neximus/acme must not stay var_lib_t).
 pub fn ensure_dir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> std::io::Result<()> {
+    let created = first_missing(path);
     std::fs::create_dir_all(path)?;
+    if let Some(top) = &created {
+        selinux::relabel_created(top);
+    }
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::other(format!("{} is a symbolic link", path.display())));
@@ -90,6 +115,21 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(tail(&p, 2).unwrap(), "two\nthree");
         assert!(!dir.join(".a.conf.cockpit-tmp").exists());
+        // replacing a file (the SELinux label copy is a no-op off RHEL)
+        write_atomic(&p, b"new\n", 0o600, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_missing_folder() {
+        let dir = crate::testutil::tempdir("fsx-missing");
+        assert_eq!(first_missing(&dir), None);
+        assert_eq!(first_missing(&dir.join("a/b/c")), Some(dir.join("a")));
+        ensure_dir(&dir.join("a/b/c"), 0o750, None).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("a/b/c")).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(first_missing(&dir.join("a/b/c")), None);
+        assert_eq!(first_missing(&dir.join("a/b/d")), Some(dir.join("a/b/d")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

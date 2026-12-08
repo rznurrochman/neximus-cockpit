@@ -201,7 +201,7 @@ impl AllowConfig {
             return true;
         }
         let Ok(addr) = ip.trim().parse::<IpAddr>().map(|a| a.to_canonical()) else { return false };
-        // no exemption for loopback: a local process is not the admin (the cockpit CLI uses the database directly)
+        // no exemption for loopback: a local process is not the admin (the neximus CLI uses the database directly)
         let relevant: Vec<&Rule> = self.rules.iter().filter(|r| r.user_id.is_none() || r.user_id == Some(user_id)).collect();
         if relevant.is_empty() {
             // no global rules and none for this user: not restricted
@@ -289,7 +289,7 @@ pub async fn reset_allowlist(db: &sqlx::SqlitePool) -> anyhow::Result<()> {
         .bind(serde_json::to_string(&s)?)
         .execute(db)
         .await?;
-    sqlx::query("INSERT INTO audit_log (user_id, username, action, target, detail, ip, created_at) VALUES (NULL, NULL, 'security.allowlist_reset', '', 'cockpit admin --allow-ip-reset', 'cli', ?)")
+    sqlx::query("INSERT INTO audit_log (user_id, username, action, target, detail, ip, created_at) VALUES (NULL, NULL, 'security.allowlist_reset', '', 'neximus admin --allow-ip-reset', 'cli', ?)")
         .bind(crate::util::now())
         .execute(db)
         .await?;

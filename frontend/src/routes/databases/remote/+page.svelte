@@ -49,6 +49,8 @@
 	}
 
 	const name = $derived(engine === 'mariadb' ? 'MariaDB' : 'PostgreSQL');
+	// ufw (Debian, Ubuntu, Arch) or firewalld (RHEL family); API answers before the port have no backend: ufw
+	const firewallName = $derived(r?.firewall_backend ?? 'ufw');
 	type Rule = DbRemote['rules'][number];
 	const columns: Col<Rule>[] = [
 		{ key: 'source', label: t('Source'), sort: (x) => x.source },
@@ -88,7 +90,7 @@
 	{#if r.firewall_active === false}
 		<div class="mb-3 flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-[13px]">
 			<CircleAlert size={16} class="shrink-0 text-red-500" />
-			<span>{t('The firewall (ufw) is not active, so remote hosts cannot be added: the database port would be open to everyone. Enable it under Security → Firewall.')}</span>
+			<span>{t('The firewall ({backend}) is not active, so remote hosts cannot be added: the database port would be open to everyone. Enable it under Security → Firewall.', { backend: firewallName })}</span>
 		</div>
 	{/if}
 

@@ -13,9 +13,10 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Empty from '#lib/components/Empty.svelte';
 	import CodeEditor from '#lib/components/CodeEditor.svelte';
+	import ContextMenu, { type MenuItem } from '#lib/components/ContextMenu.svelte';
 	import {
 		Folder, File as FileIcon, FileCode, FileArchive, Link2, Upload, FolderPlus, FilePlus, Download, Trash2, Pencil, Lock,
-		Archive, PackageOpen, RefreshCw, House, ChevronRight, Copy, ArrowUp
+		Archive, PackageOpen, RefreshCw, House, ChevronRight, Copy, ArrowUp, FolderOpen, ClipboardCopy, FolderInput
 	} from '@lucide/svelte';
 
 	// site: a website shared with me (phase 9), file manager limited to that site's folder (scope website:<id>)
@@ -36,6 +37,8 @@
 
 	let chmodOpen = $state(false);
 	let chmod = $state({ path: '', mode: '644', recursive: false });
+
+	let menu: ContextMenu | undefined = $state();
 
 	let compressOpen = $state(false);
 	let compress = $state({ dest: 'archive.zip', format: 'zip' as 'zip' | 'tar_gz' | 'tar_zst' });
@@ -91,7 +94,8 @@
 	});
 
 	const crumbs = $derived(path ? path.split('/').map((name, i, a) => ({ name, path: a.slice(0, i + 1).join('/') })) : []);
-	const isArchive = (n: string) => /\.(zip|tar|tar\.gz|tgz|tar\.zst|tar\.xz|tar\.bz2|gz|rar|7z)$/i.test(n);
+	// what the server can extract (agent: files.rs archive_kind)
+	const isArchive = (n: string) => /\.(zip|7z|tar|tar\.gz|tgz|tar\.zst|tar\.xz|tar\.bz2)$/i.test(n);
 	const isText = (e: FileEntry) => e.kind === 'file' && e.size < 5 * 1024 * 1024 && !/\.(png|jpe?g|gif|webp|avif|ico|pdf|zip|gz|tgz|zst|xz|bz2|rar|7z|mp[34]|webm|woff2?|ttf|otf|eot|so|bin|exe|iso|img|sqlite|db)$/i.test(e.name);
 
 	function open(e: FileEntry) {
@@ -214,8 +218,8 @@
 			toasts.error(e);
 		}
 	}
-	async function extract(e: FileEntry) {
-		const dest = await dialogs.prompt({ title: t("Extract {name}", { name: e.name }), label: t('Into folder'), value: path, confirm: t('Extract') });
+	async function extract(e: FileEntry, here = false) {
+		const dest = here ? path : await dialogs.prompt({ title: t("Extract {name}", { name: e.name }), label: t('Into folder'), value: path, confirm: t('Extract') });
 		if (dest === null) return;
 		try {
 			toasts.info(t('Extracting…'));
@@ -243,6 +247,77 @@
 		const base = compress.dest.replace(/\.(zip|tar\.gz|tar\.zst)$/, '');
 		if (!compress.dest.endsWith(ext)) compress.dest = base + ext;
 	});
+	function startCompress(rows: FileEntry[]) {
+		compressNames = rows.map((e) => e.name);
+		compress.dest = rows.length === 1 ? rows[0].name + '.zip' : 'archive.zip';
+		compressOpen = true;
+	}
+	// the path as the user knows it: from / (server), from ~ (home), from the site's folder (shared site)
+	function fullPath(name: string) {
+		const p = joinPath(path, name);
+		return scope === 'server' ? '/' + p : scope === 'site' ? p : home + p;
+	}
+	async function copyPath(name: string) {
+		try {
+			await navigator.clipboard.writeText(fullPath(name));
+			toasts.ok(t('Path copied'));
+		} catch {
+			toasts.error(t('The browser did not allow copying'));
+		}
+	}
+
+	// right-click / long-press on a row: the row's actions (or, with several selected, what works on all of them)
+	function rowMenu(e: FileEntry, rows: FileEntry[], at: { x: number; y: number }) {
+		const ro = session.readOnly;
+		let items: MenuItem[];
+		if (rows.length > 1) {
+			items = [
+				{ label: t('Compress {n} items', { n: rows.length }), icon: Archive, disabled: ro, run: () => startCompress(rows) },
+				'separator',
+				{ label: t('Delete {n} items', { n: rows.length }), icon: Trash2, danger: true, disabled: ro, run: () => removeSelected(rows.map((r) => r.name)) }
+			];
+		} else {
+			const file = e.kind === 'file';
+			items = [
+				e.kind === 'dir' ? { label: t('Open'), icon: FolderOpen, run: () => go(joinPath(path, e.name)) } : 'separator',
+				...(file && isText(e) ? [{ label: t('Edit'), icon: Pencil, disabled: ro, run: () => edit(joinPath(path, e.name)) }] : []),
+				...(file ? [{ label: t('Download'), icon: Download, run: () => api.files.download(joinPath(path, e.name), sc).catch(toasts.error.bind(toasts)) }] : []),
+				...(file && isArchive(e.name)
+					? [
+							'separator' as const,
+							{ label: t('Extract here'), icon: PackageOpen, disabled: ro, run: () => extract(e, true) },
+							{ label: t('Extract to…'), icon: FolderInput, disabled: ro, run: () => extract(e) }
+						]
+					: []),
+				'separator',
+				{ label: t('Rename / move'), icon: FileIcon, disabled: ro, run: () => rename(e) },
+				{ label: t('Copy'), icon: Copy, disabled: ro, run: () => copy(e) },
+				{ label: t('Compress'), icon: Archive, disabled: ro, run: () => startCompress([e]) },
+				{ label: t('Permissions'), icon: Lock, disabled: ro, run: () => startChmod(e) },
+				{ label: t('Copy path'), icon: ClipboardCopy, run: () => copyPath(e.name) },
+				'separator',
+				{ label: t('Delete'), icon: Trash2, danger: true, disabled: ro, run: () => removeSelected([e.name]) }
+			];
+		}
+		menu?.show(at.x, at.y, items);
+	}
+	// right-click on the empty part of the list / the folder bar
+	function folderMenu(ev: MouseEvent) {
+		const tgt = ev.target as HTMLElement;
+		if (tgt.closest('tbody tr, input, textarea, select, .ctxmenu')) return;
+		ev.preventDefault();
+		const ro = session.readOnly;
+		menu?.show(ev.clientX, ev.clientY, [
+			{ label: t('New folder'), icon: FolderPlus, disabled: ro, run: mkdir },
+			{ label: t('New file'), icon: FilePlus, disabled: ro, run: newFile },
+			{ label: t('Upload'), icon: Upload, disabled: ro, run: () => fileInput?.click() },
+			'separator',
+			...(path ? [{ label: t('Parent folder'), icon: ArrowUp, run: () => go(parentPath(path)) }] : []),
+			{ label: t('Refresh'), icon: RefreshCw, run: load },
+			{ label: t('Copy path'), icon: ClipboardCopy, run: () => copyPath('') }
+		]);
+	}
+
 	function iconFor(e: FileEntry) {
 		if (e.kind === 'dir') return Folder;
 		if (e.kind === 'link') return Link2;
@@ -283,15 +358,7 @@
 			show: (rows) => rows.length === 1 && rows[0].kind === 'file',
 			run: (rows) => api.files.download(joinPath(path, rows[0].name), sc).catch(toasts.error.bind(toasts))
 		},
-		{
-			label: t('Compress'),
-			icon: Archive,
-			run: (rows) => {
-				compressNames = rows.map((e) => e.name);
-				compress.dest = rows.length === 1 ? rows[0].name + '.zip' : 'archive.zip';
-				compressOpen = true;
-			}
-		},
+		{ label: t('Compress'), icon: Archive, run: (rows) => startCompress(rows) },
 		{ label: t('Delete'), icon: Trash2, danger: true, run: (rows) => removeSelected(rows.map((e) => e.name)) }
 	];
 </script>
@@ -316,6 +383,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
 	class="card relative {dragging ? 'ring-2 ring-accent-500' : ''}"
+	oncontextmenu={folderMenu}
 	ondragover={(e) => { e.preventDefault(); dragging = true; }}
 	ondragleave={() => (dragging = false)}
 	ondrop={drop}
@@ -351,6 +419,7 @@
 			search={(e) => [e.name, e.owner, e.target]}
 			placeholder={t("Filter this folder")}
 			loadingRows={8}
+			oncontextrow={rowMenu}
 			bare
 		>
 			{#snippet empty()}<Empty icon={Folder} title={t("Empty folder")} text={t("Drop files here or use Upload.")} />{/snippet}
@@ -385,6 +454,8 @@
 		<div class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg bg-accent-500/10 text-sm font-medium text-accent-600">{t("Drop to upload")}</div>
 	{/if}
 </div>
+
+<ContextMenu bind:this={menu} />
 
 <Modal bind:open={editOpen} title={editPath} size="full">
 	<CodeEditor bind:value={editText} height="65dvh" />

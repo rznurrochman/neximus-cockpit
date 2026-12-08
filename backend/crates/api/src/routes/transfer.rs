@@ -342,7 +342,7 @@ fn plan_json(p: &Plan) -> Value {
         "ok": !p.checks.iter().any(|c| c.level == "error"),
         "checks": p.checks,
         "moves": p.moves,
-        // stacks live in /var/lib/cockpit/stacks and containers are never recreated: nothing restarts
+        // stacks live in /var/lib/neximus/stacks and containers are never recreated: nothing restarts
         "needs_restart": false,
         "restart_reason": Value::Null,
         "linked": p.linked,
@@ -468,6 +468,7 @@ async fn execute(state: &AppState, actor: &str, by: i64, job: &crate::jobs::JobH
         Kind::MailDomain => {
             sqlx::query("UPDATE mail_domains SET owner_id = ? WHERE domain = ?").bind(new.id).bind(&res.key).execute(&state.db).await?;
             sqlx::query("UPDATE webmail_domains SET owner_id = ? WHERE mail_domain = ?").bind(new.id).bind(&res.key).execute(&state.db).await?;
+            crate::routes::mail::sync_sender_policy(state).await;
         }
     }
     // linked things

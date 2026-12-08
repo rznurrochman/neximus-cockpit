@@ -7,6 +7,7 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cockpit_proto::maintenance::{self as m, HealthCheck, Level};
+use cockpit_proto::platform::{self, AutoUpdates, Feature, SelinuxMode};
 use cockpit_proto::Op;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,8 +20,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/health/reboot", get(reboot_get).put(reboot_put).post(reboot_now).delete(reboot_cancel))
 }
 
+/// The critical packages in the syntax of this host's update mechanism (apt regexes, dnf globs; Arch: none).
 pub fn default_blacklist() -> Vec<String> {
-    m::CRITICAL_BLACKLIST.iter().map(|s| s.to_string()).collect()
+    m::default_blacklist(platform::host())
 }
 
 /// The blacklist the panel applies: the owner's saved list, else the default.
@@ -66,6 +68,19 @@ pub struct Inputs {
     /// (php version, number of sites)
     pub php_in_use: Vec<(String, i64)>,
     pub redis_old_running: bool,
+    // RHEL / Arch port (defaults = Debian)
+    /// "ufw" | "firewalld" ("" = ufw)
+    pub firewall_name: String,
+    /// None = unattended-upgrades
+    pub auto_updates: Option<AutoUpdates>,
+    /// pending updates of any kind (notify-only platforms report them)
+    pub pending_total: usize,
+    /// packages the update check needs (Arch: pacman-contrib, fakeroot, arch-audit)
+    pub checker_missing: Vec<String>,
+    /// RHEL: (mode, AVC denials today if known)
+    pub selinux: Option<(SelinuxMode, Option<u64>)>,
+    /// RHEL: what the panel's SELinux setup is missing (rules, labels, module), already in Indonesian
+    pub selinux_problems: Vec<String>,
 }
 
 fn chk(id: &str, group: &str, level: Level, title: &str, detail: impl Into<String>, fix: Option<Value>) -> HealthCheck {
@@ -158,12 +173,36 @@ pub fn build_checks(i: &Inputs) -> Vec<HealthCheck> {
     } else {
         chk("fail2ban", "security", Warn, "Fail2ban belum terpasang", "Percobaan login berulang (SSH, mail, panel) tidak diblokir otomatis.", href("/security/fail2ban"))
     });
+    let fw = if i.firewall_name.is_empty() { "ufw" } else { i.firewall_name.as_str() };
     c.push(match i.ufw {
         Some(true) => chk("ufw", "security", Ok, "Firewall aktif", "", None),
-        Some(false) => chk("ufw", "security", Error, "Firewall (ufw) tidak aktif", "Semua port terbuka ke internet.", href("/firewall")),
-        None => chk("ufw", "security", Warn, "Firewall (ufw) tidak terpasang", "", href("/firewall")),
+        Some(false) => chk("ufw", "security", Error, &format!("Firewall ({fw}) tidak aktif"), "Semua port terbuka ke internet.", href("/firewall")),
+        None => chk("ufw", "security", Warn, &format!("Firewall ({fw}) tidak terpasang"), "", href("/firewall")),
     });
-    c.push(if !i.security_pending.is_empty() {
+    if let Some((mode, denials)) = i.selinux {
+        c.push(match (mode, denials) {
+            (SelinuxMode::Enforcing, Some(n)) if n > 0 => chk("selinux", "security", Warn, "SELinux menolak akses hari ini", format!("{n} penolakan (AVC) sejak 00:00. Periksa: ausearch -m AVC -ts today"), href("/logs")),
+            (SelinuxMode::Enforcing, _) => chk("selinux", "security", Ok, "SELinux enforcing", "", None),
+            (SelinuxMode::Permissive, _) => chk("selinux", "security", Warn, "SELinux permissive", "Pelanggaran hanya dicatat, tidak diblokir. Disarankan: enforcing.", None),
+            (SelinuxMode::Disabled, _) => chk("selinux", "security", Warn, "SELinux nonaktif", "Server RHEL sebaiknya memakai SELinux enforcing.", None),
+        });
+        if !i.selinux_problems.is_empty() {
+            c.push(chk(
+                "selinux_setup",
+                "security",
+                Warn,
+                "Aturan SELinux panel belum lengkap",
+                format!("{}. Perbaiki: jalankan ulang install.sh, atau scripts/lib/selinux.sh setup dari folder rilis (biasanya /opt/neximus-cockpit/current)", list(&i.selinux_problems, 4)),
+                None,
+            ));
+        }
+    }
+    let notify_only = i.auto_updates == Some(AutoUpdates::NotifyOnly);
+    c.push(if notify_only && !i.security_pending.is_empty() {
+        chk("security_updates", "updates", Warn, "Paket rentan menunggu update", format!("{} paket: {}. Update manual dari Layanan → Paket.", i.security_pending.len(), list(&i.security_pending, 6)), href("/services"))
+    } else if notify_only {
+        chk("security_updates", "updates", Ok, if i.pending_total > 0 { "Update tersedia" } else { "Tidak ada update tertunda" }, if i.pending_total > 0 { format!("{} paket bisa di-update (cek + notifikasi saja).", i.pending_total) } else { String::new() }, None)
+    } else if !i.security_pending.is_empty() {
         let mut d = format!("{} paket: {}", i.security_pending.len(), list(&i.security_pending, 6));
         if !i.held.is_empty() {
             d.push_str(&format!(". Ditahan (update manual): {}", list(&i.held, 6)));
@@ -174,10 +213,15 @@ pub fn build_checks(i: &Inputs) -> Vec<HealthCheck> {
     } else {
         chk("security_updates", "updates", Ok, "Tidak ada update keamanan tertunda", "", None)
     });
-    c.push(match (i.unattended_installed, i.unattended_enabled) {
-        (true, true) => chk("unattended", "updates", Ok, "Update keamanan otomatis aktif", "Paket kritis dikecualikan.", None),
-        (true, false) => chk("unattended", "updates", Warn, "Update keamanan otomatis mati", "", href("/health#updates")),
-        (false, _) => chk("unattended", "updates", Warn, "unattended-upgrades tidak terpasang", "", href("/health#updates")),
+    c.push(match (i.auto_updates.unwrap_or(AutoUpdates::Unattended), i.unattended_installed, i.unattended_enabled) {
+        (AutoUpdates::NotifyOnly, _, _) if !i.checker_missing.is_empty() => {
+            chk("unattended", "updates", Warn, "Pengecekan update tidak bisa jalan", format!("Pasang: {}", i.checker_missing.join(", ")), href("/health#updates"))
+        }
+        (AutoUpdates::NotifyOnly, _, _) => chk("unattended", "updates", Ok, "Update: cek + notifikasi", "Platform ini tidak memasang update otomatis; update manual dari Layanan → Paket.", None),
+        (_, true, true) => chk("unattended", "updates", Ok, "Update keamanan otomatis aktif", "Paket kritis dikecualikan.", None),
+        (_, true, false) => chk("unattended", "updates", Warn, "Update keamanan otomatis mati", "", href("/health#updates")),
+        (AutoUpdates::DnfAutomatic, false, _) => chk("unattended", "updates", Warn, "dnf-automatic tidak terpasang", "", href("/health#updates")),
+        (_, false, _) => chk("unattended", "updates", Warn, "unattended-upgrades tidak terpasang", "", href("/health#updates")),
     });
     c.push(if i.reboot_required {
         chk("reboot_required", "updates", Warn, "Server perlu reboot", if i.reboot_packages.is_empty() { String::new() } else { format!("Karena: {}", list(&i.reboot_packages, 6)) }, action("reboot"))
@@ -237,7 +281,7 @@ async fn gather(state: &AppState) -> AppResult<(Inputs, Value)> {
     let php_in_use: Vec<(String, i64)> =
         sqlx::query_as("SELECT php_version, COUNT(*) FROM websites WHERE php_version IS NOT NULL AND php_version <> '' GROUP BY php_version").fetch_all(db).await.unwrap_or_default();
     // services: watched ones that exist on this server and are enabled but not running
-    let mut names: Vec<String> = ["nginx", "mariadb", "docker", "postfix", "dovecot", "rspamd", "pure-ftpd", "redis-server", "cockpit-webmail", "fail2ban", "cron"].iter().map(|s| s.to_string()).collect();
+    let mut names: Vec<String> = ["nginx", "mariadb", "docker", "postfix", "dovecot", "rspamd", "pure-ftpd", "redis-server", "neximus-webmail", "fail2ban", "cron"].iter().map(|s| s.to_string()).collect();
     if let Ok(v) = state.agent.call("health", Op::PhpVersions).await {
         for ver in v["installed"].as_array().cloned().unwrap_or_default() {
             if let Some(ver) = ver.as_str() {
@@ -281,6 +325,12 @@ async fn gather(state: &AppState) -> AppResult<(Inputs, Value)> {
         disabled_sites,
         php_in_use,
         redis_old_running: p["redis_old_running"].as_bool().unwrap_or(false),
+        firewall_name: p["firewall"].as_str().unwrap_or("").to_string(),
+        auto_updates: serde_json::from_value(p["auto_updates"].clone()).ok(),
+        pending_total: pending.len(),
+        checker_missing: serde_json::from_value(p["unattended"]["missing"].clone()).unwrap_or_default(),
+        selinux: p["selinux"]["mode"].as_str().and_then(|_| serde_json::from_value::<SelinuxMode>(p["selinux"]["mode"].clone()).ok()).map(|m| (m, p["selinux"]["denials_today"].as_u64())),
+        selinux_problems: serde_json::from_value(p["selinux"]["problems"].clone()).unwrap_or_default(),
     };
     Ok((i, p))
 }
@@ -326,11 +376,18 @@ async fn updates_view(state: &AppState) -> AppResult<Value> {
     let p = probe(state).await?;
     let mut un = p["unattended"].clone();
     un["default_blacklist"] = json!(default_blacklist());
+    let plat = state.platform();
     Ok(json!({
         "unattended": un,
         "pending": p["pending"],
         "reboot": reboot_info(state, &p).await,
         "apt_busy": p["apt_busy"],
+        // RHEL / Arch port: which mechanism, the pattern syntax, when Arch last checked
+        "mechanism": plat.auto_updates,
+        "pkg": plat.pkg,
+        "family": plat.platform.family,
+        "pattern_syntax": if plat.auto_updates == AutoUpdates::Unattended { "regex" } else { "glob" },
+        "checked_at": p["updates_checked_at"],
     }))
 }
 
@@ -369,6 +426,9 @@ pub async fn log_maintenance(state: &AppState, kind: &str, status: &str, detail:
 async fn updates_run(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
     user.require_admin()?;
     user.refuse_token()?;
+    if !state.platform().features.get(&Feature::AutoSecurityUpdates).copied().unwrap_or(true) {
+        return Err(AppError::bad("This platform only checks for updates and notifies (CentOS Stream: no security errata; Arch Linux: rolling release). Upgrade from Services → Packages."));
+    }
     let job = state.jobs.start("system.security_updates", user.id);
     let id = job.id.clone();
     let actor = user.username.clone();
@@ -526,5 +586,58 @@ mod tests {
         }
         assert!(c.iter().find(|x| x.id == "cert_expiry").unwrap().detail.contains("old"));
         assert_eq!(m::score(&c), 100 - 6 * 15);
+    }
+
+    #[test]
+    fn rhel_checks() {
+        let mut i = healthy();
+        i.firewall_name = "firewalld".into();
+        i.auto_updates = Some(AutoUpdates::DnfAutomatic);
+        i.selinux = Some((SelinuxMode::Enforcing, Some(0)));
+        let c = build_checks(&i);
+        assert!(c.iter().all(|x| x.level == Level::Ok), "{c:?}");
+        i.ufw = Some(false);
+        i.unattended_installed = false;
+        i.selinux = Some((SelinuxMode::Enforcing, Some(3)));
+        let c = build_checks(&i);
+        let get = |id: &str| c.iter().find(|x| x.id == id).unwrap().clone();
+        assert_eq!(get("ufw").title, "Firewall (firewalld) tidak aktif");
+        assert_eq!(get("unattended").title, "dnf-automatic tidak terpasang");
+        assert_eq!(get("selinux").level, Level::Warn);
+        assert!(get("selinux").detail.starts_with("3 penolakan"));
+        i.selinux = Some((SelinuxMode::Permissive, None));
+        assert_eq!(build_checks(&i).iter().find(|x| x.id == "selinux").unwrap().title, "SELinux permissive");
+        // the panel's own SELinux setup incomplete → its own warning; complete → no row
+        assert!(build_checks(&i).iter().all(|x| x.id != "selinux_setup"));
+        i.selinux_problems = vec!["/var/www/users berlabel salah".into()];
+        let c = build_checks(&i);
+        let row = c.iter().find(|x| x.id == "selinux_setup").unwrap();
+        assert_eq!(row.level, Level::Warn);
+        assert!(row.detail.starts_with("/var/www/users berlabel salah"));
+        // Debian: no SELinux row, ufw texts as before
+        let d = build_checks(&Inputs { ufw: Some(false), ..healthy() });
+        assert!(d.iter().all(|x| x.id != "selinux"));
+        assert_eq!(d.iter().find(|x| x.id == "ufw").unwrap().title, "Firewall (ufw) tidak aktif");
+    }
+
+    #[test]
+    fn notify_only_checks() {
+        let mut i = healthy();
+        i.auto_updates = Some(AutoUpdates::NotifyOnly);
+        i.unattended_installed = false;
+        i.unattended_enabled = false;
+        i.pending_total = 40;
+        let c = build_checks(&i);
+        // check + notify is the owner's policy, not a problem
+        assert!(c.iter().all(|x| x.level == Level::Ok), "{c:?}");
+        assert!(c.iter().find(|x| x.id == "security_updates").unwrap().detail.contains("40 paket"));
+        i.security_pending = vec!["openssl".into()];
+        i.checker_missing = vec!["pacman-contrib".into()];
+        let c = build_checks(&i);
+        let su = c.iter().find(|x| x.id == "security_updates").unwrap();
+        assert_eq!(su.level, Level::Warn);
+        // never the "install now" action on these platforms
+        assert_eq!(su.fix, Some(json!({"href": "/services"})));
+        assert!(c.iter().find(|x| x.id == "unattended").unwrap().detail.contains("pacman-contrib"));
     }
 }

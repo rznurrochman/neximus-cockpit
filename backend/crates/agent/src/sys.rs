@@ -1,5 +1,7 @@
-//! Users, groups and facts about the host (libc lookups, no shelling out).
+//! Users, groups and facts about the host (libc lookups; the platform facts run `systemctl --version` and the PHP CLI).
+use cockpit_proto::platform::{self, HostFacts, Platform, PlatformInfo};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 
@@ -95,6 +97,118 @@ pub fn parse_os_release(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
+// ------------------------------------------------------------------ platform (proto/src/platform.rs)
+
+/// The platform of this host as detected at startup.
+#[derive(Debug, Clone)]
+pub struct Detected {
+    pub platform: Platform,
+    /// false: an unsupported system run anyway (guessed family), or nothing recognisable (generic Debian fallback)
+    pub supported: bool,
+    pub reason: Option<String>,
+}
+
+static DETECTED: OnceLock<Detected> = OnceLock::new();
+
+/// Detection from an os-release text. Unsupported systems keep their closest family (the operator forced the
+/// install), or the generic Debian family (the behaviour before the port) when nothing matches.
+pub fn detect_from(os_release: &str) -> Detected {
+    let (platform, supported, reason) = platform::detect_or_fallback(os_release);
+    Detected { platform, supported, reason }
+}
+
+/// Detects the platform once (/etc/os-release) and makes it the process-wide host of cockpit_proto (component
+/// packages, unit names, PHP paths). Called by main before any work.
+pub fn init_platform() -> &'static Detected {
+    DETECTED.get_or_init(|| {
+        // unit tests never depend on the developer's distribution: the generic Debian family
+        let text = if cfg!(test) { String::from("ID=debian\nVERSION_ID=\"12\"\n") } else { std::fs::read_to_string("/etc/os-release").unwrap_or_default() };
+        let d = detect_from(&text);
+        if let Some(r) = &d.reason {
+            tracing::warn!("{r} Continuing as the {} family.", d.platform.family.as_str());
+        }
+        platform::set_host(d.platform.clone());
+        d
+    })
+}
+
+pub fn detected() -> &'static Detected {
+    init_platform()
+}
+
+/// The platform of this host.
+pub fn platform() -> &'static Platform {
+    &detected().platform
+}
+
+/// The systemd unit of a logical service name ("cron" → "crond" on RHEL); unknown names are returned unchanged.
+pub fn unit(logical: &str) -> String {
+    platform().unit_with(logical, &platform::host_php()).unwrap_or_else(|| logical.to_string())
+}
+
+/// The logical name of a unit (reverse of `unit`); unknown units are returned unchanged.
+pub fn logical(unit: &str) -> String {
+    platform().logical_of(unit, &platform::host_php()).unwrap_or_else(|| unit.to_string())
+}
+
+/// Probes systemd, SELinux, cgroup v2, the kernel and the installed PHP builds of a platform's layout.
+pub async fn host_facts(p: &Platform) -> HostFacts {
+    let systemd = match crate::cmd::cmd("systemctl").arg("--version").timeout(15).output().await {
+        Ok(o) => HostFacts::parse_systemd_version(&o.stdout),
+        Err(_) => 0,
+    };
+    let enforce = std::fs::read_to_string("/sys/fs/selinux/enforce").ok();
+    let facts = HostFacts {
+        systemd,
+        selinux: HostFacts::parse_selinux(enforce.as_deref()),
+        cgroup_v2: std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+        php_slots: php_slots(p).await,
+        kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string(),
+    };
+    facts
+}
+
+/// Installed PHP builds: Debian /usr/sbin/php-fpm<v>, Remi /opt/remi/php<XY>/root/usr/sbin/php-fpm, Arch
+/// /usr/bin/php-fpm(-legacy) with the version asked from the slot's CLI.
+pub async fn php_slots(p: &Platform) -> Vec<platform::PhpSlot> {
+    let layout = p.php();
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(layout.probe_dir()) else { return out };
+    let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    for n in names {
+        let Some(mut slot) = layout.slot_from_entry(&n) else { continue };
+        match layout.kind {
+            platform::PhpKind::Sury => {}
+            platform::PhpKind::RemiScl => {
+                let fpm = format!("{}/{n}/root/usr/sbin/php-fpm", layout.probe_dir());
+                if !std::path::Path::new(&fpm).exists() {
+                    continue;
+                }
+            }
+            platform::PhpKind::Arch => {
+                let Some(b) = layout.resolve(&slot.id) else { continue };
+                let o = crate::cmd::cmd(&b.cli_bin()).args(["-n", "-r", platform::PHP_VERSION_SNIPPET]).timeout(15).output().await;
+                match o {
+                    Ok(o) if o.ok() && cockpit_proto::validate::php_version(o.stdout.trim()).is_ok() => slot.version = o.stdout.trim().to_string(),
+                    _ => continue,
+                }
+            }
+        }
+        out.push(slot);
+    }
+    out
+}
+
+/// `Op::Platform`: the host's platform with fresh facts.
+pub async fn platform_info() -> PlatformInfo {
+    let d = detected();
+    let facts = host_facts(&d.platform).await;
+    // the process-wide PHP layout follows what is installed (Arch: versions are known through the slots)
+    platform::set_host_php_slots(facts.php_slots.clone());
+    d.platform.info(d.supported, d.reason.clone(), Some(facts))
+}
+
 /// First executable named `prog` on the standard PATH.
 pub fn which(prog: &str) -> Option<PathBuf> {
     for dir in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
@@ -179,6 +293,19 @@ mod tests {
         assert_eq!(parse_openssl_date("Jan 30 14:49:34 2027 GMT"), Some(1801320574));
         assert_eq!(parse_openssl_date("Feb  4 09:20:48 2027 GMT"), parse_iso_date("2027-02-04 09:20:48+00:00"));
         assert_eq!(parse_iso_date("2027-01-30 16:49:34+02:00"), Some(1801320574));
+    }
+
+    #[test]
+    fn platform_detection() {
+        let d = detect_from("ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n");
+        assert!(d.supported && d.platform.is_rhel());
+        assert_eq!(d.platform.unit("cron").as_deref(), Some("crond"));
+        let d = detect_from("ID=manjaro\nID_LIKE=arch\n");
+        assert!(!d.supported && d.platform.is_arch() && d.reason.is_some());
+        // nothing recognisable: the behaviour before the port
+        let d = detect_from("");
+        assert!(!d.supported && d.platform.is_debian());
+        assert_eq!(d.platform.web_user(), "www-data");
     }
 
     #[test]

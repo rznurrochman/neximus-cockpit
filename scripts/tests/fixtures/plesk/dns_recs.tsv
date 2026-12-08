@@ -1,0 +1,19 @@
+id	dns_zone_id	type	host	val	opt	ttl
+1	1	NS	example.com.	ns1.example.com.		NULL
+2	1	A	example.com.	203.0.113.10		NULL
+3	1	A	ns1.example.com.	203.0.113.10		NULL
+4	1	A	mail.example.com.	203.0.113.10		NULL
+5	1	CNAME	www.example.com.	example.com.		NULL
+6	1	MX	example.com.	mail.example.com.	10	NULL
+7	1	TXT	example.com.	v=spf1 +a +mx ip4:203.0.113.10 -all		NULL
+8	1	TXT	default._domainkey.example.com.	v=DKIM1; k=rsa; p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA		NULL
+9	1	SRV	_sip._tcp.example.com.	sip.example.com.	10 5 5060	NULL
+10	1	CAA	example.com.	letsencrypt.org	0 issue	NULL
+11	1	PTR	10.113.0.203.in-addr.arpa.	example.com.		NULL
+12	1	AAAA	example.com.	2001:db8::10		300
+13	1	TXT	_note.example.com.	say "hi" \\ bye		NULL
+14	1	A	ipv4.example.com.	203.0.113.10		NULL
+15	2	A	shop.example.net.	203.0.113.10		NULL
+16	2	MX	shop.example.net.	mail.example.com.	20	NULL
+17	3	A	example.org.	203.0.113.10		NULL
+18	4	A	blog.example.com.	203.0.113.10		NULL

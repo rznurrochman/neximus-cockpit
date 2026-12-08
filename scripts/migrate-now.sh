@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the in-place aaPanel → Cockpit migration NOW, on the server, detached from the SSH session.
 #
-#   sudo ./scripts/migrate-now.sh start      start it as the systemd unit "cockpit-migration" (survives SSH loss)
+#   sudo ./scripts/migrate-now.sh start      start it as the systemd unit "neximus-migration" (survives SSH loss)
 #   sudo ./scripts/migrate-now.sh status     where it is: phase, unit state, last log lines, mail & docker check
 #   sudo ./scripts/migrate-now.sh log        follow the log live (Ctrl+C only stops watching)
 #   sudo ./scripts/migrate-now.sh check      compare mail server + docker now against the snapshot taken at start
@@ -17,17 +17,32 @@
 set -Eeuo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-STATE=/var/lib/cockpit/migration
-LOG=/var/log/cockpit-migration.log
+STATE=/var/lib/neximus/migration
+LOG=/var/log/neximus-migration.log
 PHASE_FILE=$STATE/now.phase
 UNIT_FILE=$STATE/now.unit
 # each run gets its own transient unit (a finished one can linger in /run/systemd/transient)
-UNIT=$(cat "$UNIT_FILE" 2>/dev/null || echo cockpit-migration)
+UNIT=$(cat "$UNIT_FILE" 2>/dev/null || echo neximus-migration)
 OWNER=${OWNER:-andi}
 
 say() { printf '%s  %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
 phase() { mkdir -p "$STATE"; printf '%s\t%s\n' "$(date '+%F %T')" "$1" >"$PHASE_FILE"; say "=== PHASE: $1"; }
 need_root() { [ "$(id -u)" = 0 ] || { echo "Run as root."; exit 1; }; }
+
+# the in-place aaPanel migration runs on Debian/Ubuntu only (COCKPIT_FAMILY from the caller, else /etc/os-release)
+debian_family() {
+    if [ -n "${COCKPIT_FAMILY:-}" ]; then [ "$COCKPIT_FAMILY" = debian ]; return; fi
+    # shellcheck source=/dev/null
+    ( . "${PLATFORM_OS_RELEASE:-/etc/os-release}" 2>/dev/null
+      case " ${ID:-} ${ID_LIKE:-} " in *" debian "* | *" ubuntu "*) exit 0 ;; esac
+      exit 1 )
+}
+need_debian() {
+    debian_family && return 0
+    echo "The in-place aaPanel migration runs on Debian/Ubuntu only. On another system, install Cockpit on a NEW server" >&2
+    echo "and run there: migrate-aapanel.sh --from root@<this server> inventory (docs/MIGRATION.md)" >&2
+    exit 1
+}
 
 # mail + docker fingerprint (no secrets): services, listening mail ports, queue, mail db, containers
 snapshot() {
@@ -99,10 +114,11 @@ check() {
 case "${1:-}" in
     start)
         need_root
+        need_debian
         systemctl is-active --quiet "$UNIT" && { echo "Already running ($UNIT). See: $0 status"; exit 1; }
         [ -f "$STATE/cutover.done" ] && { echo "The cutover is already done ($(cat "$STATE/cutover.done"))."; exit 1; }
         mkdir -p "$STATE"
-        UNIT=cockpit-migration-$(date +%Y%m%d-%H%M%S)
+        UNIT=neximus-migration-$(date +%Y%m%d-%H%M%S)
         echo "$UNIT" >"$UNIT_FILE"
         systemd-run --unit "$UNIT" --collect --description "aaPanel to Cockpit migration" --property=KillMode=process \
             --setenv=OWNER="$OWNER" --setenv=COCKPIT_LOG="$LOG" /bin/bash "$HERE/migrate-now.sh" run
@@ -110,6 +126,7 @@ case "${1:-}" in
         echo "Progress: sudo $0 status    Live log: sudo $0 log"
         ;;
     run)
+        need_debian
         trap on_error ERR
         run
         ;;

@@ -3,7 +3,7 @@
 	import { runBulk } from '#lib/bulk.svelte.ts';
 	import { t } from '#lib/i18n.svelte.ts';
 	import { onMount } from 'svelte';
-	import { api } from '#lib/api.ts';
+	import { api, platformInfo } from '#lib/api.ts';
 	import { toasts, dialogs, runJob } from '#lib/ui.svelte.ts';
 	import type { Service, SystemInfo } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
@@ -15,6 +15,8 @@
 	let list = $state<Service[] | null>(null);
 	let info = $state<SystemInfo | null>(null);
 	let busy = $state<string | null>(null);
+	// the package manager of this server (texts of the update buttons); apt until known
+	let pkg = $state<'apt' | 'dnf' | 'pacman'>('apt');
 
 	async function load() {
 		try {
@@ -27,6 +29,7 @@
 	onMount(() => {
 		load();
 		api.system.info().then((i) => (info = i)).catch(() => {});
+		platformInfo().then((p) => (pkg = p.pkg)).catch(() => {});
 	});
 
 	async function act(s: Service, a: 'start' | 'stop' | 'restart' | 'enable' | 'disable') {
@@ -43,12 +46,16 @@
 		}
 	}
 	async function update(upgrade: boolean) {
-		if (upgrade && !(await dialogs.confirm({ title: t('Upgrade all packages?'), body: t('Runs apt upgrade. Services may restart.'), confirm: t('Upgrade') }))) return;
+		const body = { apt: t('Runs apt upgrade. Services may restart.'), dnf: t('Runs dnf upgrade. Services may restart.'), pacman: t('Runs pacman -Syu (a full system upgrade). Read the Arch Linux news first; reboot afterwards if the kernel changed.') }[pkg];
+		if (upgrade && !(await dialogs.confirm({ title: t('Upgrade all packages?'), body, confirm: t('Upgrade') }))) return;
 		await runJob(() => api.system.update(upgrade), upgrade ? t('System upgrade') : t('Package lists update'));
 	}
+	const refreshLabel = $derived({ apt: t('apt update'), dnf: t('dnf makecache'), pacman: t('Check for updates') }[pkg]);
+	// the logical name is the unit on Debian; elsewhere the agent reports the real unit (crond, firewalld, valkey…)
+	const unitOf = (s: Service) => s.unit || s.name;
 	const columns: Col<Service>[] = [
 		{ key: 'service', label: t('Service'), sort: (s) => s.label || s.name },
-		{ key: 'unit', label: t('Unit'), sort: (s) => s.name },
+		{ key: 'unit', label: t('Unit'), sort: (s) => unitOf(s) },
 		{ key: 'state', label: t('State'), sort: (s) => s.active },
 		{ key: 'boot', label: t('On boot'), sort: (s) => (s.active === 'missing' ? null : s.enabled) },
 		{ key: 'actions', label: '' }
@@ -81,7 +88,7 @@
 <PageHeader title={t("Services")} subtitle={info ? `${info.os} · ${info.kernel}` : ''}>
 	{#snippet actions()}
 		<button class="btn btn-ghost btn-icon" onclick={load}><RefreshCw size={15} /></button>
-		<button class="btn" onclick={() => update(false)}><RefreshCw size={15} /> {t("apt update")}</button>
+		<button class="btn" onclick={() => update(false)}><RefreshCw size={15} /> {refreshLabel}</button>
 		<button class="btn" onclick={() => update(true)}><Download size={15} /> {t("Upgrade system")}</button>
 	{/snippet}
 </PageHeader>
@@ -95,12 +102,12 @@
 		{filters}
 		{bulk}
 		selectable={(s) => s.controllable && s.active !== 'missing'}
-		search={(s) => [s.label, s.name]}
+		search={(s) => [s.label, s.name, s.unit]}
 		placeholder={t("Search service")}
 	>
 		{#snippet row(s)}
 			<td data-label={t("Service")} class="font-medium">{s.label || s.name}</td>
-			<td data-label={t("Unit")} class="mono text-[12px] muted">{s.name}</td>
+			<td data-label={t("Unit")} class="mono text-[12px] muted">{unitOf(s)}</td>
 			<td data-label={t("State")}><State value={s.active} /></td>
 			<td data-label={t("On boot")}>
 				{#if s.active !== 'missing' && s.controllable}

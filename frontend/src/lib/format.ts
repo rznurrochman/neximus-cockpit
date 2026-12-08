@@ -85,3 +85,8 @@ export function wibTime(ts: number | null | undefined): string {
 	if (!ts) return '—';
 	return new Date(ts * 1000).toLocaleString(i18n.locale, { timeZone: 'Asia/Jakarta', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ' WIB';
 }
+
+/** Panel a website/proxy was imported from (badge text), or '' for ones made in Cockpit. */
+export function sourceLabel(source: string | null | undefined): string {
+	return ({ aapanel: 'aaPanel', '1panel': '1Panel', cpanel: 'cPanel', plesk: 'Plesk' } as Record<string, string>)[source ?? ''] ?? '';
+}

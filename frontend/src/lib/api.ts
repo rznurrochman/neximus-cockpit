@@ -170,6 +170,29 @@ const fl = (f: T.PhpFlavor) => (f === 'fpm' ? undefined : f);
 
 // ---------- endpoints ----------
 
+let platformCache: Promise<T.PlatformInfo> | null = null;
+
+/** GET /api/system/platform once per page load (the distribution does not change under a running panel);
+ *  `reload` asks again, e.g. after a PHP build was installed. A failed request is not cached. */
+export function platformInfo(reload = false): Promise<T.PlatformInfo> {
+	if (!platformCache || reload) {
+		platformCache = api.system.platform().catch((e) => {
+			platformCache = null;
+			throw e;
+		});
+	}
+	return platformCache;
+}
+
+/** A feature flag of the platform; `fallback` while it is unknown (request failed). */
+export async function platformSupports(f: T.PlatformFeature, fallback = true): Promise<boolean> {
+	try {
+		return (await platformInfo()).features[f] ?? fallback;
+	} catch {
+		return fallback;
+	}
+}
+
 export const api = {
 	auth: {
 		login: (b: { username: string; password: string; totp?: string }) => post<T.LoginResult>('/api/auth/login', b),
@@ -257,6 +280,8 @@ export const api = {
 	},
 	system: {
 		info: () => get<T.SystemInfo>('/api/system/info'),
+		/** the distribution and what it supports; prefer `platformInfo()` (cached) in components */
+		platform: () => get<T.PlatformInfo>('/api/system/platform'),
 		stats: () => get<T.Stats>('/api/system/stats'),
 		dashboard: () => get<T.Dashboard>('/api/dashboard'),
 		services: () => get<T.Service[]>('/api/system/services'),
@@ -515,6 +540,8 @@ export const api = {
 			upload<{ uploaded?: number }>(`/api/docker/containers/${enc(id)}/files/upload${qs({ path: dir, overwrite: overwrite ? 1 : 0 })}`, files, onProgress),
 		mkdir: (id: string, path: string) => post<void>(`/api/docker/containers/${enc(id)}/files/mkdir`, { path }),
 		rename: (id: string, from: string, to: string) => post<void>(`/api/docker/containers/${enc(id)}/files/rename`, { from, to }),
+		extract: (id: string, path: string, dest: string) =>
+			post<{ dest: string; files: number; bytes: number }>(`/api/docker/containers/${enc(id)}/files/extract`, { path, dest }),
 		remove: (id: string, path: string, recursive: boolean) => del(`/api/docker/containers/${enc(id)}/files`, { path, recursive: recursive ? 1 : 0 }),
 		download: (id: string, path: string, name: string) => download(`/api/docker/containers/${enc(id)}/files/download`, { path }, name)
 	},

@@ -1,26 +1,44 @@
 //! Apache and OpenLiteSpeed behind nginx (phase 8): install and lock them to the loopback, write a site's engine
 //! files (validated, restored on failure), engine status, HTTP probes, .htaccess as the tenant, LSCache purge.
 //! Called from web.rs (site apply/remove) under its lock.
+//!
+//! Families (docs/PLATFORMS.md): Apache's files come from `ApacheLayout` (Debian apache2, RHEL/Arch httpd; the unit
+//! of the logical name `apache2`). OpenLiteSpeed/LSPHP: LiteSpeed's apt repository on Debian, its RPM repository on
+//! the RHEL family (`install_rpm`), not offered on Arch (`Feature::Openlitespeed`).
 use crate::cmd::{cmd, is_active};
 use crate::fsx;
 use crate::log::Log;
 use crate::sys::{self, R};
-use cockpit_proto::engines::{self as eng, OlsSite, Probe};
+use cockpit_proto::engines::{self as eng, ApacheLayout, OlsSite, Probe};
+use cockpit_proto::platform::{Family, Platform};
 use cockpit_proto::render::Ctx;
 use cockpit_proto::{paths, Engine, SiteKind, SiteSpec};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-const APACHECTL: &str = "/usr/sbin/apache2ctl";
-const APACHE_BIN: &str = "/usr/sbin/apache2";
 const OLS_BIN: &str = "/usr/local/lsws/bin/openlitespeed";
 const LSWSCTRL: &str = "/usr/local/lsws/bin/lswsctrl";
 const OLS_UNIT: &str = "lshttpd";
-const HTACCESS_BACKUPS: &str = "/var/lib/cockpit/htaccess";
+const HTACCESS_BACKUPS: &str = "/var/lib/neximus/htaccess";
 const LITESPEED_KEYRING: &str = "/usr/share/keyrings/litespeed-archive-keyring.gpg";
 
+fn layout() -> ApacheLayout {
+    ApacheLayout::host()
+}
+
+/// A logical service's unit on this host, from the same platform as `layout()` (the process-wide host, set at
+/// startup together with `sys::platform()`).
+fn unit_of(logical: &str) -> String {
+    cockpit_proto::platform::host().unit_with(logical, &cockpit_proto::platform::host_php()).unwrap_or_else(|| logical.to_string())
+}
+
+/// Apache's systemd unit on this host (apache2 / httpd).
+fn apache_unit() -> String {
+    unit_of("apache2")
+}
+
 pub fn apache_installed() -> bool {
-    Path::new(APACHE_BIN).exists()
+    Path::new(layout().bin).exists()
 }
 
 pub fn ols_installed() -> bool {
@@ -111,8 +129,9 @@ impl Saved {
         self.put_back();
         match self.engine {
             Some(Engine::Apache) => {
-                if is_active("apache2").await {
-                    let _ = cmd("systemctl").args(["reload", "apache2"]).timeout(60).ok().await;
+                let unit = apache_unit();
+                if is_active(&unit).await {
+                    let _ = cmd("systemctl").args(["reload", &unit]).timeout(60).ok().await;
                 }
             }
             Some(Engine::Ols) => {
@@ -164,37 +183,80 @@ fn link(saved: &mut Saved, p: &Path, target: &str) -> R<()> {
 // ------------------------------------------------------------------------------------------ Apache
 
 async fn apache_test() -> R<()> {
-    let o = cmd(APACHECTL).arg("-t").timeout(60).output().await?;
+    let l = layout();
+    let o = cmd(l.test[0]).args(&l.test[1..]).timeout(60).output().await?;
     if !o.ok() {
         return Err(format!("Apache rejected the configuration (nothing was changed):\n{}", o.message()));
     }
     Ok(())
 }
 
-/// ports.conf (loopback only), the panel's global conf, enabled; idempotent.
+/// The panel's global files (loopback only), enabled; idempotent. Debian: ports.conf + conf-available/cockpit.conf
+/// (linked), 000-default off. RHEL/Arch: the distribution's `Listen` lines commented out, the panel's conf.d file
+/// (Arch: httpd.conf gets the conf.d include when missing), the sites folder; refused when a public Listen is left.
 fn apache_base(saved: &mut Saved) -> R<()> {
-    for (p, c) in eng::apache_base_files() {
+    let l = layout();
+    for (p, c) in l.base_files() {
         let cur = std::fs::read_to_string(&p).unwrap_or_default();
         if cur != c {
             write(saved, Path::new(&p), Some(&c))?;
         }
     }
-    link(saved, Path::new(eng::APACHE_COCKPIT_CONF_ENABLED), "../conf-available/cockpit.conf")?;
+    if let Some((link_path, target)) = l.global_link {
+        link(saved, Path::new(link_path), target)?;
+    }
     // Debian's default site would answer every unknown host
-    let def = Path::new("/etc/apache2/sites-enabled/000-default.conf");
-    if std::fs::symlink_metadata(def).is_ok() {
-        saved.keep(def);
-        let _ = std::fs::remove_file(def);
+    if let Some(def) = l.default_site.map(Path::new) {
+        if std::fs::symlink_metadata(def).is_ok() {
+            saved.keep(def);
+            let _ = std::fs::remove_file(def);
+        }
+    }
+    if l.family == Family::Debian {
+        return Ok(());
+    }
+    if let Some((file, line)) = l.conf_d_include {
+        if let Ok(cur) = std::fs::read_to_string(file) {
+            let with = eng::apache_ensure_line(&cur, line);
+            if with != cur {
+                write(saved, Path::new(file), Some(&with))?;
+            }
+        }
+    }
+    let mut public = Vec::new();
+    for f in l.listen_files {
+        let Ok(cur) = std::fs::read_to_string(f) else { continue };
+        let off = eng::apache_disable_listen(&cur);
+        if off != cur {
+            write(saved, Path::new(f), Some(&off))?;
+        }
+        public.extend(eng::apache_listens(&off));
+    }
+    fsx::ensure_dir(Path::new(l.sites_dir), 0o755, is_root().then_some((0, 0))).map_err(|e| format!("{}: {e}", l.sites_dir))?;
+    // conf.d files of other packages (mod_ssl: Listen 443) are not the panel's to edit: refuse instead of taking a port
+    let conf_d = Path::new(l.global_conf).parent().map(Path::to_path_buf);
+    if let Some(Ok(rd)) = conf_d.map(std::fs::read_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "conf") && p != Path::new(l.global_conf) && !l.listen_files.iter().any(|f| Path::new(f) == p) {
+                public.extend(std::fs::read_to_string(&p).map(|t| eng::apache_listens(&t)).unwrap_or_default());
+            }
+        }
+    }
+    public.retain(|a| !a.starts_with("127.0.0.1:") && !a.starts_with("[::1]:"));
+    if !public.is_empty() {
+        return Err(format!("Apache would also listen on {} (outside the panel's files): refused, nginx owns the public ports.", public.join(", ")));
     }
     Ok(())
 }
 
 /// Write (Some) or remove (None) a site's Apache vhost; test; reload (start Apache when it is needed and stopped).
 pub async fn apache_site(name: &str, site: Option<&SiteSpec>) -> R<Saved> {
-    let avail = PathBuf::from(eng::apache_vhost_path(name));
-    let enabled = PathBuf::from(eng::apache_vhost_enabled(name));
+    let l = layout();
+    let avail = PathBuf::from(l.vhost_path(name));
+    let enabled = l.vhost_enabled(name).map(PathBuf::from);
     let mut saved = Saved { engine: Some(Engine::Apache), ..Default::default() };
-    if site.is_none() && std::fs::symlink_metadata(&avail).is_err() && std::fs::symlink_metadata(&enabled).is_err() {
+    if site.is_none() && std::fs::symlink_metadata(&avail).is_err() && enabled.as_ref().is_none_or(|e| std::fs::symlink_metadata(e).is_err()) {
         return Ok(saved);
     }
     if site.is_some() && !apache_installed() {
@@ -203,18 +265,23 @@ pub async fn apache_site(name: &str, site: Option<&SiteSpec>) -> R<Saved> {
     let r = async {
         if let Some(s) = site {
             apache_base(&mut saved)?;
-            write(&mut saved, &avail, Some(&eng::apache_vhost(s)))?;
-            link(&mut saved, &enabled, &format!("../sites-available/cockpit-{name}.conf"))?;
+            write(&mut saved, &avail, Some(&l.vhost(s)))?;
+            if let Some(en) = &enabled {
+                link(&mut saved, en, &format!("../sites-available/cockpit-{name}.conf"))?;
+            }
         } else {
-            write(&mut saved, &enabled, None)?;
+            if let Some(en) = &enabled {
+                write(&mut saved, en, None)?;
+            }
             write(&mut saved, &avail, None)?;
         }
         if apache_installed() {
             apache_test().await?;
-            if is_active("apache2").await {
-                cmd("systemctl").args(["reload", "apache2"]).timeout(120).ok().await.map_err(|e| format!("Apache did not reload: {e}"))?;
+            let unit = apache_unit();
+            if is_active(&unit).await {
+                cmd("systemctl").args(["reload", &unit]).timeout(120).ok().await.map_err(|e| format!("Apache did not reload: {e}"))?;
             } else if site.is_some() {
-                cmd("systemctl").args(["enable", "--now", "apache2"]).timeout(120).ok().await.map_err(|e| format!("Apache did not start: {e}"))?;
+                cmd("systemctl").args(["enable", "--now", &unit]).timeout(120).ok().await.map_err(|e| format!("Apache did not start: {e}"))?;
             }
         }
         Ok::<(), String>(())
@@ -229,20 +296,31 @@ pub async fn apache_site(name: &str, site: Option<&SiteSpec>) -> R<Saved> {
     }
 }
 
-/// After installing apache2 (services kept from starting): lock it to the loopback, modules, web group.
+/// After installing Apache (services kept from starting): lock it to the loopback, modules, web group.
+/// Debian: a2dismod/a2enmod; RHEL/Arch: the modules are loaded by the panel's global file (`IfModule` guarded).
 pub async fn configure_apache(ctx: &Ctx, log: &Log) -> R<()> {
+    let l = layout();
     let mut saved = Saved::default();
     apache_base(&mut saved)?;
-    for m in ["mpm_prefork", "mpm_worker", "php8.1", "php8.2", "php8.3", "php8.4", "php8.5", "cgi", "cgid"] {
-        let _ = cmd("a2dismod").args(["-q", "-f", m]).timeout(60).output().await;
+    if l.family == Family::Debian {
+        for m in ["mpm_prefork", "mpm_worker", "php8.1", "php8.2", "php8.3", "php8.4", "php8.5", "cgi", "cgid"] {
+            let _ = cmd("a2dismod").args(["-q", "-f", m]).timeout(60).output().await;
+        }
+        for m in eng::APACHE_MODULES {
+            cmd("a2enmod").args(["-q", m]).timeout(60).ok().await.map_err(|e| format!("a2enmod {m}: {e}"))?;
+        }
     }
-    for m in eng::APACHE_MODULES {
-        cmd("a2enmod").args(["-q", m]).timeout(60).ok().await.map_err(|e| format!("a2enmod {m}: {e}"))?;
+    // Apache reads the tenants' sites through the web server's group (sites are 2750 root:<web group>) and talks to
+    // the PHP-FPM sockets (<web user>:<web group> 0660) as that group's member. Arch: Apache's user is the web user.
+    let user = l.user;
+    if ctx.web_user != user && sys::group_gid(&ctx.web_user).is_some() && sys::user(user).is_some() {
+        cmd("usermod").args(["-aG", &ctx.web_user, user]).ok().await?;
+        log.line(format!("{user} added to the group {} (reads the sites like nginx does).", ctx.web_user));
     }
-    // Apache reads the tenants' sites through the web server's group (sites are 2750 root:<web group>)
-    if ctx.web_user != "www-data" && sys::group_gid(&ctx.web_user).is_some() && sys::user("www-data").is_some() {
-        cmd("usermod").args(["-aG", &ctx.web_user, "www-data"]).ok().await?;
-        log.line(format!("www-data added to the group {} (reads the sites like nginx does).", ctx.web_user));
+    // RHEL: 8081 is transproxy_port_t in the stock policy; httpd_t may only bind http_port_t (the installer labels
+    // it too; no-op off the RHEL family)
+    if let Err(e) = crate::selinux::ensure_http_port(eng::APACHE_PORT).await {
+        log.line(format!("SELinux: port {} not labeled http_port_t ({e}); Apache may fail to start.", eng::APACHE_PORT));
     }
     apache_test().await?;
     log.line(format!("Apache listens on 127.0.0.1:{} only.", eng::APACHE_PORT));
@@ -451,24 +529,78 @@ pub async fn litespeed_repo(codename: &str, log: &Log) -> R<()> {
     crate::services::apt_pub(&["update"]).stream_ok(log).await
 }
 
-/// LSPHP packages to install for a version: the base set plus common extensions the repository has.
+/// LSPHP packages to install for a version: the base set plus common extensions the repository has
+/// (`engines::lsphp_install_candidates` of this family, filtered by the package manager's candidates).
 pub async fn lsphp_packages(version: &str) -> Vec<String> {
-    let t = cockpit_proto::php::lsphp_tag(version);
-    let base = cockpit_proto::Component::Lsphp { version: version.to_string() }.packages();
-    let extra: Vec<String> = ["imap", "redis", "imagick", "memcached", "igbinary", "sqlite3", "pgsql"].iter().map(|e| format!("lsphp{t}-{e}")).collect();
-    let mut all = base.clone();
-    all.extend(extra);
-    let mut c = cmd("apt-cache").arg("policy");
-    for p in &all {
-        c = c.arg(p);
-    }
-    let pol = c.timeout(120).output().await.map(|o| crate::services::parse_policy(&o.stdout)).unwrap_or_default();
+    let all = eng::lsphp_install_candidates(cockpit_proto::platform::host().family, version);
+    let pol = crate::pkg::policy(&all).await;
     all.into_iter().filter(|p| pol.get(p).is_some_and(|x| x.1.is_some())).collect()
+}
+
+/// The LiteSpeed RPM repository (as repo.litespeed.sh writes it, over HTTPS, signed): key + .repo file.
+async fn litespeed_rpm_repo(p: &Platform, log: &Log) -> R<()> {
+    if !Path::new(eng::LITESPEED_GPG_FILE).exists() {
+        let tmp = format!("{}.download", eng::LITESPEED_GPG_FILE);
+        cmd("curl").args(["-fsSL", "--retry", "3", "-o", &tmp, eng::litespeed_gpg_url(p.major)]).timeout(120).stream_ok(log).await?;
+        let key = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&tmp);
+        if !key.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+            return Err("The LiteSpeed signing key did not download correctly.".into());
+        }
+        fsx::write_atomic(Path::new(eng::LITESPEED_GPG_FILE), &key, 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
+    }
+    if !Path::new(eng::LITESPEED_REPO_FILE).exists() {
+        log.line("Enabling the LiteSpeed repository");
+        fsx::write_str(eng::LITESPEED_REPO_FILE, &eng::litespeed_repo_file(p.major), 0o644)?;
+    }
+    Ok(())
+}
+
+/// RHEL family: OpenLiteSpeed or an LSPHP version from LiteSpeed's RPM repository. The LSPHP builds link against
+/// Remi's gd3php / libicu and EPEL+CRB libraries (LiteSpeed's own setup script enables the same), so Remi comes first.
+/// The openlitespeed package starts the server from its scriptlet on *:8088 / *:7080: it is stopped, locked to the
+/// loopback by `configure_ols`, then started. Caller holds `pkg::LOCK` (services::install).
+pub async fn install_rpm(p: &Platform, c: &cockpit_proto::Component, log: &Log) -> R<Value> {
+    use cockpit_proto::Component;
+    if p.family != Family::Rhel {
+        return Err("OpenLiteSpeed from the LiteSpeed RPM repository needs the RHEL family.".into());
+    }
+    crate::pkg::dnf::ensure_remi(p, log).await?;
+    litespeed_rpm_repo(p, log).await?;
+    let pkgs: Vec<String> = match c {
+        Component::Openlitespeed => vec!["openlitespeed".into()],
+        Component::Lsphp { version } => {
+            let pkgs = lsphp_packages(version).await;
+            let main = format!("lsphp{}", cockpit_proto::php::lsphp_tag(version));
+            if !pkgs.contains(&main) {
+                return Err(format!("LSPHP {version} is not in the LiteSpeed repository for EL{} (yet).", p.major));
+            }
+            pkgs
+        }
+        _ => return Err("Not an OpenLiteSpeed component.".into()),
+    };
+    let hold = crate::pkg::hold_services(true);
+    let r = crate::pkg::install_locked(&pkgs, log).await;
+    drop(hold);
+    r?;
+    if *c == Component::Openlitespeed {
+        let ctx = crate::web::detect_ctx().await;
+        configure_ols(&ctx, log).await?;
+        let unit = unit_of("lshttpd");
+        match cmd("systemctl").args(["enable", "--now", &unit]).timeout(120).output().await {
+            Ok(o) if o.ok() => log.line(format!("{unit}: enabled and started")),
+            Ok(o) => log.line(format!("{unit}: installed but not started ({})", o.message())),
+            Err(e) => log.line(format!("{unit}: {e}")),
+        }
+        ensure_ols_started(log).await;
+    }
+    Ok(json!({ "installed": c }))
 }
 
 /// Sites of an engine on disk (removal guards).
 pub fn apache_site_names() -> Vec<String> {
-    std::fs::read_dir("/etc/apache2/sites-enabled")
+    let l = layout();
+    std::fs::read_dir(l.sites_enabled.unwrap_or(l.sites_dir))
         .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_string_lossy().strip_prefix("cockpit-").and_then(|n| n.strip_suffix(".conf")).map(String::from)).collect())
         .unwrap_or_default()
 }
@@ -496,8 +628,8 @@ pub async fn status() -> R<Value> {
         "listen": "80, 443", "status": Value::Null,
     })];
     let a_inst = apache_installed();
-    let a_run = a_inst && is_active("apache2").await;
-    let a_ver = if a_inst { cmd(APACHE_BIN).arg("-v").timeout(20).output().await.ok().and_then(|o| parse_apache_version(&o.stdout)) } else { None };
+    let a_run = a_inst && is_active(&apache_unit()).await;
+    let a_ver = if a_inst { cmd(layout().bin).arg("-v").timeout(20).output().await.ok().and_then(|o| parse_apache_version(&o.stdout)) } else { None };
     let a_stat = if a_run {
         cmd("curl")
             .args(["-s", "--max-time", "3", "-H"])
@@ -555,7 +687,7 @@ pub async fn restart(engine: Engine) -> R<Value> {
                 return Err("Apache is not installed.".into());
             }
             apache_test().await?;
-            cmd("systemctl").args(["restart", "apache2"]).timeout(120).ok().await?;
+            cmd("systemctl").args(["restart", &apache_unit()]).timeout(120).ok().await?;
         }
         Engine::Ols => {
             if !ols_installed() {
@@ -768,6 +900,87 @@ mod tests {
     fn htaccess_paths() {
         assert_eq!(htaccess_rel("blog", "public_html"), "sites/blog/public_html/.htaccess");
         assert_eq!(htaccess_rel("blog", ""), "sites/blog/.htaccess");
+    }
+
+    #[test]
+    fn layout_in_tests_is_debian() {
+        // unit tests run as the generic Debian family: the paths of before the port
+        assert_eq!(layout().bin, "/usr/sbin/apache2");
+        assert_eq!(apache_unit(), "apache2");
+    }
+
+    fn live_site(name: &str, engine: Engine, kind: SiteKind, php: &str) -> SiteSpec {
+        use cockpit_proto::spec::*;
+        SiteSpec {
+            id: 1,
+            name: name.into(),
+            owner: "budi".into(),
+            kind,
+            domains: vec![format!("{name}.example.com")],
+            web_root: "public_html".into(),
+            php_version: Some(php.into()),
+            preset: Preset::Wordpress,
+            php: PhpSettings::default(),
+            tls: Tls { cert: None, letsencrypt: false, force_https: false, http2: true, hsts: false },
+            rewrite: String::new(),
+            enabled: true,
+            client_max_body_mb: None,
+            waf: Default::default(),
+            engine,
+            lscache: engine == Engine::Ols,
+            hardening: Default::default(),
+            app: None,
+        }
+    }
+
+    fn live_platform() {
+        let text = std::fs::read_to_string("/etc/os-release").unwrap();
+        cockpit_proto::platform::set_host(crate::sys::detect_from(&text).platform);
+        eprintln!("family: {:?}", cockpit_proto::platform::host().family);
+    }
+
+    /// Live, in a throwaway container only (root, Apache installed, a PHP-FPM pool on /run/php/cockpit-<site>.sock):
+    /// `COCKPIT_LIVE_SITE=blog COCKPIT_LIVE_PHP=8.3 <agent test binary> engines::tests::live_apache --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_apache() {
+        live_platform();
+        let name = std::env::var("COCKPIT_LIVE_SITE").unwrap_or_else(|_| "blog".into());
+        let php = std::env::var("COCKPIT_LIVE_PHP").unwrap_or_else(|_| "8.3".into());
+        let ctx = crate::web::detect_ctx().await;
+        let log = Log::none();
+        configure_apache(&ctx, &log).await.unwrap();
+        let site = live_site(&name, Engine::Apache, SiteKind::Php, &php);
+        apache_site(&name, Some(&site)).await.unwrap();
+        let st = live_site("static1", Engine::Apache, SiteKind::Static, &php);
+        apache_site("static1", Some(&st)).await.unwrap();
+        eprintln!("sites: {:?}", apache_site_names());
+        eprintln!("{}", serde_json::to_string_pretty(&status().await.unwrap()).unwrap());
+        restart(Engine::Apache).await.unwrap();
+        // removal of one site keeps Apache healthy
+        apache_site("static1", None).await.unwrap();
+        assert!(!apache_site_names().contains(&"static1".to_string()));
+    }
+
+    /// Live OpenLiteSpeed + LSPHP (RHEL: after `install_rpm`-equivalent packages):
+    /// `<agent test binary> engines::tests::live_ols --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_ols() {
+        live_platform();
+        let php = std::env::var("COCKPIT_LIVE_PHP").unwrap_or_else(|_| "8.3".into());
+        let ctx = crate::web::detect_ctx().await;
+        let log = Log::none();
+        // the order of install_rpm / services::install: lock down, start through systemd, then the fallback
+        configure_ols(&ctx, &log).await.unwrap();
+        let unit = unit_of("lshttpd");
+        cmd("systemctl").args(["enable", "--now", &unit]).timeout(120).ok().await.unwrap();
+        ensure_ols_started(&log).await;
+        eprintln!("lsphp installed: {:?}", lsphp_installed());
+        let site = live_site("shop", Engine::Ols, SiteKind::Php, &php);
+        ols_site("shop", Some(&site), &ctx).await.unwrap();
+        eprintln!("ols sites: {:?}, lsphp users: {:?}", ols_site_names(), lsphp_users(&php));
+        eprintln!("{}", serde_json::to_string_pretty(&status().await.unwrap()).unwrap());
     }
 
     #[test]

@@ -1,0 +1,4 @@
+id	login	home	shell	account_id
+10	exampleftp	/var/www/vhosts/example.com	/usr/local/psa/bin/chrootsh	20
+11	otherftp	/var/www/vhosts/other.example.net	/bin/false	25
+12	shopftp	/var/www/vhosts/example.com/shop.example.net	/bin/false	26

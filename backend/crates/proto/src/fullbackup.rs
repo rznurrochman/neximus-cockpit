@@ -1,14 +1,15 @@
 //! Full server backup (phase 7, docs/API.md "Full server backup"): the shapes shared by the API and the agent,
 //! naming and validation rules, and the GFS retention rule. A *set* is one run: a directory
-//! `/var/lib/cockpit/backups/full/<YYYYMMDD-HHMMSS>/` (WIB time) holding `manifest.json` and one archive per item.
+//! `/var/lib/neximus/backups/full/<YYYYMMDD-HHMMSS>/` (WIB time) holding `manifest.json` and one archive per item.
+use crate::platform::{Family, Platform};
 use crate::validate::{self, V};
 use crate::DbEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const FULL_DIR: &str = "/var/lib/cockpit/backups/full";
+pub const FULL_DIR: &str = "/var/lib/neximus/backups/full";
 /// SSH key and pinned host keys for SFTP destinations.
-pub const SSH_DIR: &str = "/var/lib/cockpit/backup-ssh";
+pub const SSH_DIR: &str = "/var/lib/neximus/backup-ssh";
 /// Asia/Jakarta has no daylight saving time.
 pub const WIB_OFFSET: i64 = 7 * 3600;
 /// Sets whose run failed completely are removed after this long.
@@ -205,6 +206,28 @@ pub struct Manifest {
     pub items: Vec<Item>,
     pub total_size: u64,
     pub encrypted: bool,
+    /// the system the set was taken on (absent in sets of release 0.2 and older: Debian/Ubuntu); restore-server.sh
+    /// refuses a set of another family
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<SetPlatform>,
+}
+
+/// The distribution of the server a set comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPlatform {
+    pub family: Family,
+    /// os-release ID (ubuntu, rocky, arch...)
+    pub id: String,
+    #[serde(default)]
+    pub version_id: String,
+    #[serde(default)]
+    pub pretty: String,
+}
+
+impl SetPlatform {
+    pub fn of(p: &Platform) -> SetPlatform {
+        SetPlatform { family: p.family, id: p.id.clone(), version_id: p.version_id.clone(), pretty: p.pretty.clone() }
+    }
 }
 
 impl Manifest {
@@ -242,6 +265,117 @@ pub struct RemoteIndex {
 pub struct RemoteFile {
     pub name: String,
     pub size: u64,
+}
+
+// ------------------------------------------------------------------ what the configuration archive holds
+
+/// The folder inside `config.tar.zst` with the panel's online database copies and the recorded command outputs.
+pub const CONFIG_EXTRA: &str = "cockpit-extra";
+
+/// Debian/Ubuntu: the configuration archive of release 0.2 (unchanged).
+const DEBIAN_CONFIG_PATHS: &[&str] = &[
+    "etc/neximus",
+    "var/lib/neximus",
+    "etc/nginx",
+    "etc/letsencrypt",
+    "etc/php",
+    "etc/mysql",
+    "etc/postgresql",
+    "etc/pure-ftpd",
+    "etc/ufw",
+    "etc/fail2ban",
+    "etc/cron.d",
+    "var/spool/cron",
+    "etc/ssh/sshd_config",
+    "etc/ssh/sshd_config.d",
+    "etc/docker/daemon.json",
+    "etc/apache2",
+    "usr/local/lsws/conf",
+    "usr/local/lsws/lsphp85/etc",
+    "var/lib/neximus-webmail",
+    "etc/hosts",
+    "etc/hostname",
+];
+
+/// The PostgreSQL files worth keeping where the configuration sits in the data directory (RHEL, Arch).
+const PG_CONF_FILES: &[&str] = &["postgresql.conf", "postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "conf.d"];
+
+/// Paths of the server configuration archive (relative to /; missing ones are skipped by the agent).
+pub fn config_paths(p: &Platform) -> Vec<String> {
+    if p.family == Family::Debian {
+        return DEBIAN_CONFIG_PATHS.iter().map(|s| s.to_string()).collect();
+    }
+    let rel = |s: &str| s.trim_start_matches('/').to_string();
+    let (my_cnf, my_dir) = p.mysql_conf();
+    let pg = p.pg("");
+    let mut v: Vec<String> = ["etc/neximus", "var/lib/neximus", "etc/nginx", "etc/letsencrypt"].iter().map(|s| s.to_string()).collect();
+    // PHP: Remi SCL keeps every version under /etc/opt/remi/php<XY>; Arch has /etc/php and /etc/php-legacy
+    match p.family {
+        Family::Rhel => v.push("etc/opt/remi".into()),
+        _ => v.extend(["etc/php".to_string(), "etc/php-legacy".into()]),
+    }
+    v.push(rel(my_cnf));
+    v.push(rel(my_dir));
+    v.extend(PG_CONF_FILES.iter().map(|f| rel(&format!("{}/{f}", pg.conf_dir))));
+    v.push(rel(&pg.tls_dir));
+    let fw = match p.firewall() {
+        crate::platform::FirewallKind::Firewalld => "etc/firewalld",
+        crate::platform::FirewallKind::Ufw => "etc/ufw",
+    };
+    v.extend(["etc/pure-ftpd", fw, "etc/fail2ban", "etc/cron.d", "var/spool/cron", "etc/ssh/sshd_config", "etc/ssh/sshd_config.d", "etc/docker/daemon.json", "etc/httpd"].iter().map(|s| s.to_string()));
+    if p.family == Family::Rhel {
+        v.extend(["usr/local/lsws/conf", "usr/local/lsws/lsphp85/etc"].iter().map(|s| s.to_string()));
+    }
+    v.extend(["var/lib/neximus-webmail", "etc/hosts", "etc/hostname"].iter().map(|s| s.to_string()));
+    // repositories and package manager settings (dnf-automatic, versionlock; pacman mirrors and hooks, not its keyring)
+    match p.family {
+        Family::Rhel => v.extend(["etc/yum.repos.d", "etc/pki/rpm-gpg", "etc/dnf"].iter().map(|s| s.to_string())),
+        _ => v.extend(["etc/pacman.conf", "etc/pacman.d/mirrorlist", "etc/pacman.d/hooks"].iter().map(|s| s.to_string())),
+    }
+    v
+}
+
+/// Paths of `mail-config.tar.zst` (besides the DKIM key folder). RHEL 8 keeps Redis in /etc/redis.conf, RHEL 10 and
+/// Arch run Valkey.
+pub fn mail_config_paths(p: &Platform) -> Vec<&'static str> {
+    let mut v = vec!["etc/postfix", "etc/dovecot", "etc/rspamd", "etc/pki/dovecot", "etc/opendkim", "etc/redis"];
+    if p.family != Family::Debian {
+        v.extend(["etc/redis.conf", "etc/valkey"]);
+    }
+    v
+}
+
+/// A command whose output is kept in `cockpit-extra/<file>` of the configuration archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub file: &'static str,
+    pub argv: Vec<&'static str>,
+}
+
+fn record(file: &'static str, argv: &[&'static str]) -> Record {
+    Record { file, argv: argv.to_vec() }
+}
+
+/// What the configuration archive records about the system: the package lists (restore-server.sh reinstalls them),
+/// and on RHEL with SELinux on, the local SELinux customizations (`semanage export`, put back with `semanage import`).
+/// Debian: dpkg-selections.txt and apt-manual.txt, as before the port.
+pub fn config_records(p: &Platform, selinux_enabled: bool) -> Vec<Record> {
+    match p.family {
+        Family::Debian => vec![record("dpkg-selections.txt", &["dpkg", "--get-selections"]), record("apt-manual.txt", &["apt-mark", "showmanual"])],
+        Family::Rhel => {
+            let mut v = vec![
+                // every package with its version (reference)
+                record("rpm-packages.txt", &["rpm", "-qa", "--qf", "%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}.%{ARCH}\n"]),
+                // what was installed on purpose (the list restore-server.sh installs); -C: no network, no cache needed
+                record("dnf-userinstalled.txt", &["dnf", "-q", "-C", "repoquery", "--userinstalled", "--qf", "%{name}"]),
+            ];
+            if selinux_enabled {
+                v.push(record("selinux-local.txt", &["semanage", "export"]));
+            }
+            v
+        }
+        Family::Arch => vec![record("pacman-explicit.txt", &["pacman", "-Qqe"]), record("pacman-foreign.txt", &["pacman", "-Qqm"])],
+    }
 }
 
 // ------------------------------------------------------------------ names
@@ -344,7 +478,7 @@ pub fn check_container_name(v: &str) -> V {
     check_volume_name(v).map_err(|_| format!("\"{v}\" is not a container name."))
 }
 
-/// Absolute folders outside system trees (stack folders: /www/dk_master/x, /opt/app, /var/lib/cockpit/stacks/x).
+/// Absolute folders outside system trees (stack folders: /www/dk_master/x, /opt/app, /var/lib/neximus/stacks/x).
 pub fn check_abs_dir(v: &str) -> V {
     const DENY: &[&str] = &["/", "/etc", "/proc", "/sys", "/dev", "/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/run", "/var", "/root", "/tmp"];
     let ok = v.starts_with('/')
@@ -776,6 +910,65 @@ mod tests {
         assert_eq!(j["kind"], "sftp");
     }
 
+    fn os(name: &str) -> Platform {
+        let text = std::fs::read_to_string(format!("{}/tests/fixtures/os-release/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        crate::platform::detect(&text).unwrap()
+    }
+
+    /// Debian/Ubuntu archive the same paths and records as release 0.2 (production sets stay comparable).
+    #[test]
+    fn debian_config_unchanged() {
+        for name in ["ubuntu2204", "ubuntu2404", "debian12"] {
+            let p = os(name);
+            let v = config_paths(&p);
+            assert_eq!(v, DEBIAN_CONFIG_PATHS.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            assert_eq!(v.len(), 21);
+            assert_eq!(&v[..5], ["etc/neximus", "var/lib/neximus", "etc/nginx", "etc/letsencrypt", "etc/php"]);
+            assert_eq!(mail_config_paths(&p), ["etc/postfix", "etc/dovecot", "etc/rspamd", "etc/pki/dovecot", "etc/opendkim", "etc/redis"]);
+            let r = config_records(&p, true);
+            assert_eq!(r, [record("dpkg-selections.txt", &["dpkg", "--get-selections"]), record("apt-manual.txt", &["apt-mark", "showmanual"])]);
+        }
+    }
+
+    #[test]
+    fn rhel_config() {
+        for name in ["rocky8", "alma9", "rocky10", "centos-stream9"] {
+            let p = os(name);
+            let v = config_paths(&p);
+            for want in ["etc/neximus", "var/lib/neximus", "etc/nginx", "etc/opt/remi", "etc/my.cnf", "etc/my.cnf.d", "var/lib/pgsql/data/postgresql.conf", "var/lib/pgsql/data/pg_hba.conf", "var/lib/pgsql/data/conf.d", "var/lib/pgsql/cockpit-ssl", "etc/firewalld", "etc/httpd", "etc/yum.repos.d", "etc/pki/rpm-gpg", "etc/dnf", "usr/local/lsws/conf", "var/lib/neximus-webmail", "etc/cron.d", "var/spool/cron"] {
+                assert!(v.contains(&want.to_string()), "{name}: {want}");
+            }
+            for not in ["etc/php", "etc/mysql", "etc/postgresql", "etc/ufw", "etc/apache2", "var/lib/pgsql/data", "etc/pacman.conf"] {
+                assert!(!v.contains(&not.to_string()), "{name}: {not}");
+            }
+            assert!(v.iter().all(|x| !x.starts_with('/') && !x.is_empty()));
+            assert!(mail_config_paths(&p).contains(&"etc/valkey") && mail_config_paths(&p).contains(&"etc/redis.conf"));
+            let r = config_records(&p, false);
+            assert_eq!(r.iter().map(|x| x.file).collect::<Vec<_>>(), ["rpm-packages.txt", "dnf-userinstalled.txt"]);
+            assert_eq!(r[1].argv, ["dnf", "-q", "-C", "repoquery", "--userinstalled", "--qf", "%{name}"]);
+            assert_eq!(r[0].argv[3], "%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}.%{ARCH}\n");
+            let r = config_records(&p, true);
+            assert_eq!(r.last().unwrap(), &record("selinux-local.txt", &["semanage", "export"]));
+        }
+    }
+
+    #[test]
+    fn arch_config() {
+        let p = os("arch");
+        let v = config_paths(&p);
+        for want in ["etc/php", "etc/php-legacy", "etc/my.cnf", "etc/my.cnf.d", "var/lib/postgres/data/postgresql.conf", "var/lib/postgres/cockpit-ssl", "etc/ufw", "etc/httpd", "etc/pacman.conf", "etc/pacman.d/mirrorlist", "etc/pacman.d/hooks"] {
+            assert!(v.contains(&want.to_string()), "{want}");
+        }
+        for not in ["etc/pacman.d", "etc/pacman.d/gnupg", "etc/opt/remi", "etc/firewalld", "usr/local/lsws/conf", "etc/yum.repos.d", "etc/mysql"] {
+            assert!(!v.contains(&not.to_string()), "{not}");
+        }
+        let r = config_records(&p, true);
+        assert_eq!(r, [record("pacman-explicit.txt", &["pacman", "-Qqe"]), record("pacman-foreign.txt", &["pacman", "-Qqm"])]);
+        assert!(mail_config_paths(&p).contains(&"etc/valkey"));
+        let sp = SetPlatform::of(&p);
+        assert_eq!((sp.family, sp.id.as_str()), (Family::Arch, "arch"));
+    }
+
     #[test]
     fn manifest_round_trip() {
         let m = Manifest {
@@ -800,11 +993,22 @@ mod tests {
             }],
             total_size: 10,
             encrypted: true,
+            platform: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("\"status\":\"partial\""));
+        assert!(!s.contains("platform"), "no platform: the manifest of release 0.2");
         let back: Manifest = serde_json::from_str(&s).unwrap();
         assert_eq!(back, m);
+        // a set of a newer release (with its platform) still reads, and the other way round
+        let mut m2 = m.clone();
+        m2.platform = Some(SetPlatform { family: Family::Rhel, id: "rocky".into(), version_id: "9.5".into(), pretty: "Rocky Linux 9.5".into() });
+        let s2 = serde_json::to_string(&m2).unwrap();
+        assert!(s2.contains(r#""platform":{"family":"rhel","id":"rocky","version_id":"9.5","pretty":"Rocky Linux 9.5"}"#), "{s2}");
+        assert_eq!(serde_json::from_str::<Manifest>(&s2).unwrap(), m2);
+        let mut v: serde_json::Value = serde_json::from_str(&s2).unwrap();
+        v["platform"] = serde_json::json!({"family": "arch", "id": "arch"});
+        assert_eq!(serde_json::from_value::<Manifest>(v).unwrap().platform.unwrap().family, Family::Arch);
         assert_eq!(back.item("site-shop.tar.zst").unwrap().name, "shop");
         assert_eq!(Manifest::compute_status(&[]), SetStatus::Error);
     }

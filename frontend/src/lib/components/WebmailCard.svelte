@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Webmail (cockpit-webmail) on the Mail page: service state and its IMAP/SMTP/Sieve checks, ManageSieve for
+	// Webmail (neximus-webmail) on the Mail page: service state and its IMAP/SMTP/Sieve checks, ManageSieve for
 	// filters & auto-reply, webmail.<domain> hosts (nginx + Let's Encrypt) and the Roundcube import.
 	import { t } from '#lib/i18n.svelte.ts';
 	import { api, ApiError } from '#lib/api.ts';
@@ -72,7 +72,7 @@
 	async function installSieve() {
 		const ok = await dialogs.confirm({
 			title: t('Install ManageSieve?'),
-			body: t('Installs dovecot-managesieved listening on 127.0.0.1:4190 only, validates the configuration and reloads Dovecot. A reload keeps IMAP connections open; on any error the change is rolled back.'),
+			body: t('Installs ManageSieve (Debian: dovecot-managesieved, RHEL: dovecot-pigeonhole, Arch: pigeonhole) listening on 127.0.0.1:4190 only, validates the configuration and reloads Dovecot. A reload keeps IMAP connections open; on any error the change is rolled back.'),
 			confirm: t('Install')
 		});
 		if (!ok) return;
@@ -132,7 +132,7 @@
 	{#if !wm}
 		<p class="px-4 py-3 text-[13px] muted">{t('Loading…')}</p>
 	{:else if !wm.installed}
-		<p class="px-4 py-3 text-[13px] muted">{t('The webmail service (cockpit-webmail) is not installed on this server. It is installed together with Cockpit updates.')}</p>
+		<p class="px-4 py-3 text-[13px] muted">{t('The webmail service (neximus-webmail) is not installed on this server. It is installed together with Cockpit updates.')}</p>
 	{:else}
 		<div class="space-y-4 p-4">
 			{#if session.isAdmin && !wm.managesieve}

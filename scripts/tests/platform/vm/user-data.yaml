@@ -1,0 +1,24 @@
+#cloud-config
+# cloud-init for a throwaway test VM (vm/README.md). Replace the ssh key; nothing here is a secret.
+hostname: nxtest-vm
+fqdn: nxtest-vm.example.com
+users:
+  - name: tester
+    groups: [wheel, sudo]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAA...replace-with-your-test-key tester@example.com
+ssh_pwauth: false
+# console login for debugging only (VM is on a NAT network): password "nxtest"
+chpasswd:
+  expire: false
+  users:
+    - {name: root, password: nxtest, type: text}
+package_update: false
+runcmd:
+  # RHEL family: keep SELinux enforcing (cloud images ship it so; fail loudly if not)
+  - [sh, -c, "command -v getenforce >/dev/null || exit 0; [ \"$(getenforce)\" = Enforcing ] || echo 'WARNING: SELinux is not enforcing' >/etc/motd"]
+  - "command -v dnf >/dev/null && dnf -y install audit policycoreutils-python-utils rsync tar jq curl || true"
+  - "command -v pacman >/dev/null && pacman -Sy --noconfirm --needed rsync tar jq curl || true"
+  - "command -v apt-get >/dev/null && apt-get update && apt-get install -y rsync jq curl || true"

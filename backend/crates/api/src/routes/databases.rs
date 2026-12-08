@@ -22,6 +22,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
+use cockpit_proto::platform::Family;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -162,10 +163,9 @@ async fn engines(State(state): State<AppState>, user: CurrentUser) -> AppResult<
         .await
         .unwrap_or(Value::Null);
     let mut out = Vec::new();
-    for (e, svc, bins) in [
-        (Engine::Mariadb, "mariadb", &["/usr/sbin/mariadbd", "/usr/sbin/mysqld"][..]),
-        (Engine::Postgres, "postgresql", &["/usr/lib/postgresql"][..]),
-    ] {
+    let platform = cockpit_proto::platform::host();
+    for (e, svc) in [(Engine::Mariadb, "mariadb"), (Engine::Postgres, "postgresql")] {
+        let bins = server_probes(platform.family, e);
         let version = engine::version(e).await;
         let active = service_active(&status, svc);
         out.push(json!({
@@ -177,6 +177,18 @@ async fn engines(State(state): State<AppState>, user: CurrentUser) -> AppResult<
         }));
     }
     Ok(Json(out))
+}
+
+/// Files whose presence means the database server is installed (the logical service names stay "mariadb" and
+/// "postgresql" on every platform).
+fn server_probes(f: Family, e: Engine) -> &'static [&'static str] {
+    match (f, e) {
+        (Family::Arch, Engine::Mariadb) => &["/usr/bin/mariadbd", "/usr/sbin/mariadbd"],
+        (_, Engine::Mariadb) => &["/usr/sbin/mariadbd", "/usr/sbin/mysqld"],
+        (Family::Debian, Engine::Postgres) => &["/usr/lib/postgresql"],
+        // postgresql-server (RHEL; PGDG: /usr/pgsql-<v>, found through the version query) / postgresql (Arch)
+        (_, Engine::Postgres) => &["/usr/bin/postgres"],
+    }
 }
 
 /// Read a service state out of the agent's ServiceStatus answer (a list of {name, active} or a map).
@@ -1300,5 +1312,18 @@ mod tests {
         assert_eq!(service_active(&v, "postgresql"), Some(false));
         assert_eq!(service_active(&json!({ "mariadb": "active" }), "mariadb"), Some(true));
         assert_eq!(service_active(&Value::Null, "mariadb"), None);
+    }
+
+    #[test]
+    fn install_probes_per_family() {
+        // Debian: the probes of release 0.1
+        assert_eq!(server_probes(Family::Debian, Engine::Mariadb), &["/usr/sbin/mariadbd", "/usr/sbin/mysqld"]);
+        assert_eq!(server_probes(Family::Debian, Engine::Postgres), &["/usr/lib/postgresql"]);
+        // Rocky 9 (MariaDB 10.11 from rpm.mariadb.org, AppStream postgresql-server 16): /usr/sbin/mariadbd, /usr/bin/postgres
+        assert_eq!(server_probes(Family::Rhel, Engine::Mariadb)[0], "/usr/sbin/mariadbd");
+        assert_eq!(server_probes(Family::Rhel, Engine::Postgres), &["/usr/bin/postgres"]);
+        // Arch: /usr/bin/mariadbd (/usr/sbin is a link to it), /usr/bin/postgres
+        assert_eq!(server_probes(Family::Arch, Engine::Mariadb)[0], "/usr/bin/mariadbd");
+        assert_eq!(server_probes(Family::Arch, Engine::Postgres), &["/usr/bin/postgres"]);
     }
 }

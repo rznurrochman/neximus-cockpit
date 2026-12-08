@@ -1,9 +1,10 @@
 //! Phase 12 F9: websites that run an application (Node.js, Python, Go or any binary) instead of static/PHP files.
 //!
-//! The app runs as a system unit `cockpit-app-<site>.service` under the tenant's Linux user, sandboxed to the site
+//! The app runs as a system unit `neximus-app-<site>.service` under the tenant's Linux user, sandboxed to the site
 //! folder, listening on a loopback port the panel assigns; nginx stays in front (TLS, WAF, protection) and proxies to it.
 //! Builds (`npm ci`, `pip install`...) run as a transient unit with the same sandbox plus CPU/RAM/time limits.
 use crate::paths;
+use crate::platform::Family;
 use crate::validate::{self, V};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,10 +16,10 @@ pub const PORT_MAX: u16 = 29999;
 pub const NODE_VERSIONS: &[&str] = &["18", "20", "22", "24"];
 pub const RUNTIME_DIR: &str = "/opt/cockpit/runtimes";
 /// Environment files of the apps: 0640 root:cp-<tenant>, written from the panel's encrypted copy.
-pub const ENV_DIR: &str = "/etc/cockpit/apps";
-/// Unix-socket listen mode: /run/cockpit-apps/<site>/app.sock (folder 2750 cp-<tenant>:<web group>, made at boot by
-/// /etc/tmpfiles.d/cockpit-app-<site>.conf).
-pub const RUN_DIR: &str = "/run/cockpit-apps";
+pub const ENV_DIR: &str = "/etc/neximus/apps";
+/// Unix-socket listen mode: /run/neximus-apps/<site>/app.sock (folder 2750 cp-<tenant>:<web group>, made at boot by
+/// /etc/tmpfiles.d/neximus-app-<site>.conf).
+pub const RUN_DIR: &str = "/run/neximus-apps";
 pub const TMPFILES_DIR: &str = "/etc/tmpfiles.d";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 /// Names the environment of an app may not set (the panel sets them, or they would escape the sandbox's intent).
@@ -235,12 +236,71 @@ impl AppSpec {
     }
 }
 
+/// How the agent tells that python3.X can create a virtualenv (`python3.X -m venv` needs ensurepip and its wheels).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VenvProbe {
+    /// Debian/Ubuntu: ensurepip is split off into python3.X-venv; this file is there when it is installed
+    File(String),
+    /// RHEL, Arch: ensurepip is part of the interpreter's packages (RHEL: its wheels in python3.X-pip-wheel /
+    /// -setuptools-wheel, required by python3.X-libs). Run `python3.X -I -c VENV_PROBE`; exit 0 = usable.
+    Import,
+}
+
+/// Python code of `VenvProbe::Import`: venv and ensurepip import, and the wheels ensurepip would install exist.
+/// RHEL debundles them (/usr/share/python3.X-wheels, python3.X-pip-wheel), and `import ensurepip` alone still
+/// succeeds when they were removed (checked on rockylinux:8 with 3.6 and 3.11, rockylinux:9 with 3.9, Arch 3.14):
+/// 3.11+ list them in `_get_packages()`, older RHEL builds keep them in `_WHEEL_DIR`.
+pub const VENV_PROBE: &str = "import ensurepip as e, os, sysconfig, venv
+d = os.path.join(os.path.dirname(e.__file__), '_bundled')
+g = getattr(e, '_get_packages', None)
+if g:
+    for p in g().values():
+        assert os.path.exists(p.wheel_path or os.path.join(d, p.wheel_name)), p
+else:
+    ds = [x for x in (sysconfig.get_config_var('WHEEL_PKG_DIR'), getattr(e, '_WHEEL_DIR', None), d) if x and os.path.isdir(x)]
+    assert any(f.startswith('pip-') and f.endswith('.whl') for x in ds for f in os.listdir(x)), 'no pip wheel'
+";
+
+pub fn venv_probe(family: Family, v: &str) -> VenvProbe {
+    match family {
+        Family::Debian => VenvProbe::File(format!("/usr/lib/python{v}/ensurepip/__init__.py")),
+        Family::Rhel | Family::Arch => VenvProbe::Import,
+    }
+}
+
+/// Packages that give python3.X its virtualenv support. `owner`: the package that owns /usr/bin/python3.X (RHEL
+/// `rpm -qf`, e.g. python3.11, python39, python3; Arch `pacman -Qqo`, python). Debian: python3.X-venv. RHEL: the
+/// ensurepip wheels of that interpreter (<owner>-pip-wheel, and <owner>-setuptools-wheel before 3.12). Arch: the
+/// interpreter's own package again (it ships ensurepip). Empty: nothing the panel can install.
+pub fn venv_packages(family: Family, v: &str, owner: Option<&str>) -> Vec<String> {
+    match family {
+        Family::Debian => vec![format!("python{v}-venv")],
+        Family::Rhel => {
+            let Some(o) = owner.filter(|o| !o.is_empty()) else { return Vec::new() };
+            let minor: u32 = v.strip_prefix("3.").and_then(|m| m.parse().ok()).unwrap_or(0);
+            // EL8's python36 uses the wheels of the system python (python3-pip-wheel)
+            let o = if o == "python36" { "python3" } else { o };
+            let mut p = vec![format!("{o}-pip-wheel")];
+            if minor < 12 {
+                p.push(format!("{o}-setuptools-wheel"));
+            }
+            p
+        }
+        Family::Arch => owner.filter(|o| !o.is_empty()).map(|o| vec![o.to_string()]).unwrap_or_default(),
+    }
+}
+
 pub fn node_dir(major: &str) -> String {
     format!("{RUNTIME_DIR}/node/{major}")
 }
 
+/// Prefix of the app units ("neximus-app-"; "cockpit-app-" before release 0.2, renamed by the upgrade).
+pub fn unit_prefix() -> String {
+    format!("{}-app-", paths::OS_PREFIX)
+}
+
 pub fn unit_name(site: &str) -> String {
-    format!("cockpit-app-{site}.service")
+    format!("{}{site}.service", unit_prefix())
 }
 
 pub fn unit_path(site: &str) -> String {
@@ -256,8 +316,18 @@ pub fn socket_dir(site: &str) -> String {
     format!("{RUN_DIR}/{site}")
 }
 
+/// The socket nginx connects to (security review L5): a hard link of the app's socket that root makes in
+/// root's folder RUN_DIR after checking it is a socket of the folder's owner. The tenant can replace app.sock in its
+/// own folder at any time (a symlink to another tenant's socket, say); it cannot touch this name.
+pub fn proxy_socket_path(site: &str) -> String {
+    format!("{RUN_DIR}/{site}.sock")
+}
+
+/// The agent binary the unit calls (as root, `+`) after the start to make that link.
+pub const AGENT_BIN: &str = "/usr/local/bin/neximus-agent";
+
 pub fn tmpfiles_path(site: &str) -> String {
-    format!("{TMPFILES_DIR}/cockpit-app-{site}.conf")
+    format!("{TMPFILES_DIR}/{}{site}.conf", unit_prefix())
 }
 
 /// systemd-tmpfiles line recreating the socket folder at boot: setgid, owned by the tenant, group = web server, so
@@ -407,7 +477,102 @@ pub fn search_path(owner: &str, site: &str, spec: &AppSpec) -> String {
     p.join(":")
 }
 
-/// The sandbox shared by the service and its builds (systemd property lines, without the `[Service]` header).
+// ------------------------------------------------------------------ systemd versions (RHEL 8 = 239)
+
+/// Where a property line goes: an app's unit file, or a `systemd-run --property=` of a build. They differ: systemd
+/// only warns about (and ignores) a key it does not know in a unit file, but `systemd-run` refuses the whole
+/// transient unit ("Unknown assignment"), and its client knows fewer keys than the unit file parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    UnitFile,
+    Transient,
+}
+
+/// Oldest systemd that takes the property `key` (the part before `=`) in `t`; 0 = every supported version.
+/// Upstream versions, except where a supported distribution differs (checked on rockylinux:8, systemd 239-82.el8:
+/// `systemd-analyze verify` for unit files, `systemd-run --property=` for transient units):
+/// - RestrictSUIDSGID= (upstream 242) is known to RHEL 8's unit file parser (backport); an upstream 239-241 would
+///   warn and ignore it, which is harmless in a unit file. RHEL 8's systemd-run refuses it.
+/// - LockPersonality= (235) is refused by RHEL 8's systemd-run although its unit files take it; 249 takes it.
+pub fn min_systemd(key: &str, t: Target) -> u32 {
+    match (key, t) {
+        ("ProtectHostname", _) => 242,
+        ("ProtectKernelLogs", _) => 244,
+        ("ProtectClock", _) => 245,
+        ("ProtectProc" | "ProcSubset", _) => 247,
+        ("SocketBindAllow" | "SocketBindDeny", _) => 249,
+        ("RestrictSUIDSGID", Target::UnitFile) => 239,
+        ("RestrictSUIDSGID", Target::Transient) => 242,
+        ("LockPersonality", Target::Transient) => 240,
+        _ => 0,
+    }
+}
+
+/// Is the property line `Key=value` taken by systemd `version` in `t`? 0 = unknown version: everything (the
+/// behaviour before the port; every Debian/Ubuntu target has systemd ≥ 249).
+pub fn supported(line: &str, version: u32, t: Target) -> bool {
+    let key = line.split_once('=').map(|(k, _)| k).unwrap_or(line);
+    version == 0 || version >= min_systemd(key, t)
+}
+
+/// Removes the lines systemd `version` does not take in `t` and adds what replaces them on old systemd: the system
+/// calls ProtectClock=, ProtectKernelLogs= and ProtectHostname= block (`~@clock`, `syslog`, `sethostname`
+/// `setdomainname`, answered with EPERM like those settings do). Nothing replaces ProtectProc=invisible
+/// (/proc per-mount options need Linux 5.8), RestrictSUIDSGID= (NoNewPrivileges= already makes set-uid bits
+/// ineffective) and LockPersonality= of a build on 239. SocketBind* is covered by the panel's port watchdog.
+/// On systemd ≥ 249 the lines are returned unchanged.
+pub fn adapt(lines: Vec<String>, version: u32, t: Target) -> Vec<String> {
+    let mut deny: Vec<&str> = Vec::new();
+    let mut out = Vec::with_capacity(lines.len() + 2);
+    for l in lines {
+        if supported(&l, version, t) {
+            out.push(l);
+            continue;
+        }
+        match l.as_str() {
+            "ProtectClock=yes" => deny.push("@clock"),
+            "ProtectKernelLogs=yes" => deny.push("syslog"),
+            "ProtectHostname=yes" => deny.extend(["sethostname", "setdomainname"]),
+            _ => {}
+        }
+    }
+    if !deny.is_empty() {
+        out.push(format!("SystemCallFilter=~{}", deny.join(" ")));
+        out.push("SystemCallErrorNumber=EPERM".into());
+    }
+    out
+}
+
+/// `systemd-run` learned `--working-directory=` in 240; older ones take the WorkingDirectory= property.
+pub fn run_working_directory(dir: &str, version: u32) -> String {
+    if version != 0 && version < 240 {
+        format!("--property=WorkingDirectory={dir}")
+    } else {
+        format!("--working-directory={dir}")
+    }
+}
+
+/// systemd 239 (RHEL 8) applies the unit's UMask= to the folders it creates as mount points for BindPaths= inside
+/// TemporaryFileSystem=: /var/www/users/<tenant> becomes 0750 root and the app cannot reach its own site folder
+/// (seen on rockylinux:8; 249 and later create them 0755). Below 249 the umask is set by a shell in front of the
+/// program instead of UMask=.
+pub fn umask_by_shell(version: u32) -> bool {
+    version != 0 && version < 249
+}
+
+/// `/bin/sh -c "umask U && exec \"$@\"" sh <ExecStart>`: `exec_start` (already in systemd syntax) runs with that
+/// umask; `$$` is systemd's literal `$`.
+pub fn umask_wrap(exec: &str, umask: &str) -> String {
+    format!("/bin/sh -c \"umask {umask} && exec \\\"$$@\\\"\" sh {exec}")
+}
+
+/// The sandbox of the app service on a host with systemd `version` (0 = unknown: the full set).
+pub fn sandbox_for(owner: &str, site: &str, version: u32, t: Target) -> Vec<String> {
+    adapt(sandbox(owner, site), version, t)
+}
+
+/// The sandbox shared by the service and its builds (systemd property lines, without the `[Service]` header), as
+/// systemd ≥ 249 takes it; `sandbox_for` adapts it to the host.
 pub fn sandbox(owner: &str, site: &str) -> Vec<String> {
     let root = site_root(owner, site);
     vec![
@@ -465,8 +630,11 @@ pub fn exec_start(spec: &AppSpec) -> Result<String, String> {
     }
 }
 
-/// /etc/systemd/system/cockpit-app-<site>.service
-pub fn render_unit(owner: &str, site: &str, spec: &AppSpec) -> Result<String, String> {
+/// /etc/systemd/system/neximus-app-<site>.service for a host with systemd `systemd` (`HostFacts::systemd`; 0 =
+/// unknown: every property, as on systemd ≥ 249). On older systemd (RHEL 8: 239) the properties it does not know
+/// are left out or replaced (`adapt`). cgroup v1 needs nothing here: systemd applies MemoryMax= as MemoryLimit= on
+/// the legacy hierarchy (src/core/cgroup.c since 231), CPUQuota= and TasksMax= have v1 controllers.
+pub fn render_unit(owner: &str, site: &str, spec: &AppSpec, systemd: u32) -> Result<String, String> {
     let user = paths::linux_user(owner);
     let mut l = vec![
         "# Managed by Neximus Cockpit. Changes made here are overwritten.".to_string(),
@@ -492,7 +660,19 @@ pub fn render_unit(owner: &str, site: &str, spec: &AppSpec) -> Result<String, St
         // a stale socket from the previous run would make bind() fail (removed as the tenant, it owns it)
         l.push(format!("ExecStartPre=-/bin/rm -f -- {}", socket_path(site)));
     }
-    l.push(format!("ExecStart={}", exec_start(spec)?));
+    // the umask of the app's files: 0027, socket mode 0007 (nginx's group must be able to connect)
+    let umask = if spec.listen == ListenMode::Socket { "0007" } else { "0027" };
+    let by_shell = umask_by_shell(systemd);
+    if by_shell {
+        l.push(format!("ExecStart={}", umask_wrap(&exec_start(spec)?, umask)));
+    } else {
+        l.push(format!("ExecStart={}", exec_start(spec)?));
+    }
+    if spec.listen == ListenMode::Socket {
+        // root (+) links the socket the app made into root's folder, where nginx connects (security review L5);
+        // `-`: an app that is slow to create its socket still starts (the panel's periodic check links it later)
+        l.push(format!("ExecStartPost=-+{AGENT_BIN} app-socket-link {site} --wait 30"));
+    }
     l.push(format!("Restart={}", spec.restart.as_systemd()));
     l.push("RestartSec=3".into());
     l.push("TimeoutStopSec=20".into());
@@ -501,21 +681,25 @@ pub fn render_unit(owner: &str, site: &str, spec: &AppSpec) -> Result<String, St
     l.push(format!("MemoryMax={}M", spec.memory_max_mb));
     l.push(format!("CPUQuota={}%", spec.cpu_quota));
     l.push(format!("TasksMax={}", spec.tasks_max));
-    l.extend(sandbox(owner, site));
+    l.extend(sandbox_for(owner, site, systemd, Target::UnitFile).into_iter().filter(|p| !(by_shell && p.starts_with("UMask="))));
+    let mut bind = Vec::new();
     match spec.listen {
         ListenMode::Port => {
             // the app may listen on its own port only (outbound connections and UDP are not affected); ignored by
             // systemd builds without BPF (249 on Ubuntu 22.04): the panel's port watchdog covers those
-            l.push(format!("SocketBindAllow=tcp:{}", spec.port));
+            bind.push(format!("SocketBindAllow=tcp:{}", spec.port));
         }
         ListenMode::Socket => {
             l.push(format!("ReadWritePaths={}", socket_dir(site)));
             // the socket must be writable by the web group (nginx connects to it); the folder is setgid web group
-            l.push("UMask=0007".into());
+            if !by_shell {
+                l.push(format!("UMask={umask}"));
+            }
         }
     }
-    l.push("SocketBindAllow=udp".into());
-    l.push("SocketBindDeny=any".into());
+    bind.push("SocketBindAllow=udp".into());
+    bind.push("SocketBindDeny=any".into());
+    l.extend(bind.into_iter().filter(|b| supported(b, systemd, Target::UnitFile)));
     l.push(String::new());
     l.push("[Install]".into());
     l.push("WantedBy=multi-user.target".into());
@@ -523,7 +707,7 @@ pub fn render_unit(owner: &str, site: &str, spec: &AppSpec) -> Result<String, St
     Ok(l.join("\n"))
 }
 
-/// /etc/cockpit/apps/<site>.env
+/// /etc/neximus/apps/<site>.env
 pub fn render_env(spec: &AppSpec) -> String {
     let mut s = String::from("# Managed by Neximus Cockpit. Changes made here are overwritten.\n");
     for (k, v) in &spec.env {
@@ -532,8 +716,10 @@ pub fn render_env(spec: &AppSpec) -> String {
     s
 }
 
-/// `systemd-run` arguments of a build (after `systemd-run`): a transient unit with the app's sandbox and limits.
-pub fn build_args(owner: &str, site: &str, spec: &AppSpec, unit: &str) -> Result<Vec<String>, String> {
+/// `systemd-run` arguments of a build (after `systemd-run`): a transient unit with the app's sandbox and limits, as
+/// systemd `systemd` takes them (0 = unknown: as systemd ≥ 249). systemd-run refuses a transient unit with one
+/// property it does not know, so the set is adapted to the host (`adapt`).
+pub fn build_args(owner: &str, site: &str, spec: &AppSpec, unit: &str, systemd: u32) -> Result<Vec<String>, String> {
     let Some(cmd) = &spec.build else { return Err("This app has no build command.".into()) };
     let user = paths::linux_user(owner);
     let mut a = vec![
@@ -544,14 +730,15 @@ pub fn build_args(owner: &str, site: &str, spec: &AppSpec, unit: &str) -> Result
         format!("--unit={unit}"),
         format!("--uid={user}"),
         format!("--gid={user}"),
-        format!("--working-directory={}", workdir(owner, site, spec)),
+        run_working_directory(&workdir(owner, site, spec), systemd),
         format!("--property=MemoryMax={}M", spec.build_memory_mb),
         format!("--property=CPUQuota={}%", spec.build_cpu_quota),
         format!("--property=RuntimeMaxSec={}", spec.build_timeout_s),
         format!("--property=TasksMax={}", spec.tasks_max.max(256)),
         format!("--property=EnvironmentFile=-{}", env_path(site)),
     ];
-    for p in sandbox(owner, site) {
+    let by_shell = umask_by_shell(systemd);
+    for p in sandbox_for(owner, site, systemd, Target::Transient).into_iter().filter(|p| !(by_shell && p.starts_with("UMask="))) {
         a.push(format!("--property={p}"));
     }
     for (k, v) in base_env(owner, site, spec) {
@@ -560,7 +747,8 @@ pub fn build_args(owner: &str, site: &str, spec: &AppSpec, unit: &str) -> Result
         }
         a.push(format!("--setenv={k}={v}"));
     }
-    a.extend(["/bin/sh".to_string(), "-c".into(), build_command(owner, site, spec, cmd)]);
+    let script = build_command(owner, site, spec, cmd);
+    a.extend(["/bin/sh".to_string(), "-c".into(), if by_shell { format!("umask 0027; {script}") } else { script }]);
     Ok(a)
 }
 
@@ -611,7 +799,7 @@ pub enum PortOwner {
     Other { unit: Option<String> },
 }
 
-/// The systemd unit of a process from its /proc/<pid>/cgroup text ("0::/system.slice/cockpit-app-shop.service").
+/// The systemd unit of a process from its /proc/<pid>/cgroup text ("0::/system.slice/neximus-app-shop.service").
 pub fn unit_from_cgroup(cg: &str) -> Option<String> {
     cg.lines().find_map(|l| {
         let path = l.rsplit(':').next()?;
@@ -619,9 +807,11 @@ pub fn unit_from_cgroup(cg: &str) -> Option<String> {
     })
 }
 
-/// "cockpit-app-<site>.service" → site
+/// "neximus-app-<site>.service" → site (also the name before release 0.2, "cockpit-app-<site>.service": an app
+/// started before the upgrade is still the site's own app)
 pub fn site_of_unit(unit: &str) -> Option<String> {
-    let s = unit.strip_prefix("cockpit-app-")?.strip_suffix(".service")?;
+    let legacy = paths::legacy_os_name("app-");
+    let s = unit.strip_prefix(unit_prefix().as_str()).or_else(|| unit.strip_prefix(legacy.as_str()))?.strip_suffix(".service")?;
     validate::slug(s).ok().map(|_| s.to_string())
 }
 
@@ -724,9 +914,9 @@ mod tests {
     #[test]
     fn watchdog_verdicts() {
         // the app itself on its own port
-        assert_eq!(verdict(Some("shop"), Some("cockpit-app-shop.service"), 1001, Some("cp-bob")), Verdict::Ok);
+        assert_eq!(verdict(Some("shop"), Some("neximus-app-shop.service"), 1001, Some("cp-bob")), Verdict::Ok);
         // another app, a tenant's cron/PHP/shell process, or anything on a free port of the range: killed
-        assert_eq!(verdict(Some("shop"), Some("cockpit-app-blog.service"), 1002, Some("cp-eve")), Verdict::Kill);
+        assert_eq!(verdict(Some("shop"), Some("neximus-app-blog.service"), 1002, Some("cp-eve")), Verdict::Kill);
         assert_eq!(verdict(Some("shop"), Some("php8.3-fpm.service"), 1002, Some("cp-eve")), Verdict::Kill);
         assert_eq!(verdict(None, Some("cron.service"), 1002, Some("cp-eve")), Verdict::Kill);
         assert_eq!(verdict(Some("shop"), None, 1500, None), Verdict::Kill);
@@ -734,7 +924,7 @@ mod tests {
         assert_eq!(verdict(Some("shop"), Some("docker.service"), 0, Some("root")), Verdict::Report);
         assert_eq!(verdict(None, None, 33, Some("www-data")), Verdict::Report);
         // a unit named like the app but the port belongs to another app: not "Ok"
-        assert_eq!(verdict(Some("blog"), Some("cockpit-app-shop.service"), 1001, Some("cp-bob")), Verdict::Kill);
+        assert_eq!(verdict(Some("blog"), Some("neximus-app-shop.service"), 1001, Some("cp-bob")), Verdict::Kill);
     }
 
     #[test]
@@ -751,15 +941,18 @@ mod tests {
     fn socket_mode_unit_and_tmpfiles() {
         let mut s = AppSpec { start: "node server.js".into(), port: 20001, listen: ListenMode::Socket, ..Default::default() };
         s.env.clear();
-        let u = render_unit("bob", "shop", &s).unwrap();
-        assert!(u.contains("Environment=\"SOCKET=/run/cockpit-apps/shop/app.sock\""), "{u}");
+        let u = render_unit("bob", "shop", &s, 249).unwrap();
+        assert!(u.contains("Environment=\"SOCKET=/run/neximus-apps/shop/app.sock\""), "{u}");
         assert!(!u.contains("PORT="));
-        assert!(u.contains("ReadWritePaths=/run/cockpit-apps/shop"));
-        assert!(u.contains("ExecStartPre=-/bin/rm -f -- /run/cockpit-apps/shop/app.sock"));
+        assert!(u.contains("ReadWritePaths=/run/neximus-apps/shop"));
+        assert!(u.contains("ExecStartPre=-/bin/rm -f -- /run/neximus-apps/shop/app.sock"));
         assert!(u.contains("UMask=0007") && !u.contains("SocketBindAllow=tcp"));
-        let p = render_unit("bob", "shop", &AppSpec { start: "node server.js".into(), port: 20001, ..Default::default() }).unwrap();
+        // security review L5: root links the socket where nginx connects, after the start
+        assert!(u.contains("ExecStartPost=-+/usr/local/bin/neximus-agent app-socket-link shop --wait 30"), "{u}");
+        assert_eq!(proxy_socket_path("shop"), "/run/neximus-apps/shop.sock");
+        let p = render_unit("bob", "shop", &AppSpec { start: "node server.js".into(), port: 20001, ..Default::default() }, 249).unwrap();
         assert!(p.contains("PORT=20001") && p.contains("SocketBindAllow=tcp:20001") && !p.contains("SOCKET="));
-        assert_eq!(render_tmpfiles("bob", "shop", "www-data").lines().nth(1), Some("d /run/cockpit-apps/shop 2750 cp-bob www-data -"));
+        assert_eq!(render_tmpfiles("bob", "shop", "www-data").lines().nth(1), Some("d /run/neximus-apps/shop 2750 cp-bob www-data -"));
         let mut r = AppSpec { start: "x".into(), port: 20001, ..Default::default() };
         r.env.insert("SOCKET".into(), "/tmp/x".into());
         assert!(r.check().is_err(), "SOCKET is reserved");
@@ -820,13 +1013,13 @@ mod tests {
         let mut s = spec();
         s.start = "node server.js --name \"my app\" 100% $HOME".into();
         s.workdir = "app".into();
-        let u = render_unit("budi", "shop", &s).unwrap();
+        let u = render_unit("budi", "shop", &s, 249).unwrap();
         assert!(u.contains("User=cp-budi\nGroup=cp-budi\n"));
         assert!(u.contains("WorkingDirectory=/var/www/users/budi/sites/shop/app\n"));
         assert!(u.contains("Environment=\"PORT=20001\"\n"));
         assert!(u.contains("Environment=\"PATH=/var/www/users/budi/sites/shop/app/node_modules/.bin:/opt/cockpit/runtimes/node/22/bin:/usr/local/bin:/usr/bin:/bin\"\n"));
         assert!(u.contains("Environment=\"NODE_ENV=production\"\n"));
-        assert!(u.contains("EnvironmentFile=-/etc/cockpit/apps/shop.env\n"));
+        assert!(u.contains("EnvironmentFile=-/etc/neximus/apps/shop.env\n"));
         assert!(u.contains("ExecStart=/usr/bin/env -- \"node\" \"server.js\" \"--name\" \"my app\" \"100%%\" \"$HOME\"\n"), "{u}");
         assert!(u.contains("TemporaryFileSystem=/var/www/users:ro\nBindPaths=/var/www/users/budi/sites/shop\nReadWritePaths=/var/www/users/budi/sites/shop\n"));
         assert!(u.contains("SocketBindAllow=tcp:20001\nSocketBindAllow=udp\nSocketBindDeny=any\n"));
@@ -836,11 +1029,11 @@ mod tests {
         let mut s = spec();
         s.shell = true;
         s.start = "npm start -- --port $PORT".into();
-        let u = render_unit("budi", "shop", &s).unwrap();
+        let u = render_unit("budi", "shop", &s, 249).unwrap();
         assert!(u.contains("ExecStart=/bin/sh -c \"npm start -- --port $$PORT\"\n"), "{u}");
         // python: the venv first in PATH, unbuffered output
         let s = AppSpec { runtime: AppRuntime::Python, version: Some("3.10".into()), start: "uvicorn main:app --port ${PORT}".into(), port: 20005, ..Default::default() };
-        let u = render_unit("budi", "api", &s).unwrap();
+        let u = render_unit("budi", "api", &s, 249).unwrap();
         assert!(u.contains("PATH=/var/www/users/budi/sites/api/.venv/bin:/usr/local/bin"));
         assert!(u.contains("PYTHONUNBUFFERED=1") && !u.contains("NODE_ENV"));
     }
@@ -858,16 +1051,16 @@ mod tests {
     #[test]
     fn build() {
         let mut s = spec();
-        assert!(build_args("budi", "shop", &s, "u").is_err());
+        assert!(build_args("budi", "shop", &s, "u", 249).is_err());
         s.build = Some("npm ci && npm run build".into());
-        let a = build_args("budi", "shop", &s, "cockpit-build-shop-1").unwrap();
+        let a = build_args("budi", "shop", &s, "neximus-build-shop-1", 249).unwrap();
         assert!(a.contains(&"--uid=cp-budi".to_string()) && a.contains(&"--wait".to_string()) && a.contains(&"--pipe".to_string()));
         assert!(a.contains(&"--property=MemoryMax=1024M".to_string()) && a.contains(&"--property=RuntimeMaxSec=900".to_string()));
         assert!(a.contains(&"--property=TemporaryFileSystem=/var/www/users:ro".to_string()));
         assert!(a.iter().any(|x| x.starts_with("--setenv=PATH=")) && !a.iter().any(|x| x.starts_with("--setenv=PORT=")));
         assert_eq!(&a[a.len() - 3..], &["/bin/sh".to_string(), "-c".into(), "npm ci && npm run build".into()]);
         let p = AppSpec { runtime: AppRuntime::Python, version: Some("3.10".into()), start: "python app.py".into(), port: 20002, build: Some("pip install -r requirements.txt".into()), ..Default::default() };
-        let a = build_args("budi", "api", &p, "u").unwrap();
+        let a = build_args("budi", "api", &p, "u", 249).unwrap();
         assert_eq!(a.last().unwrap(), "[ -x /var/www/users/budi/sites/api/.venv/bin/python ] || /usr/bin/python3.10 -m venv /var/www/users/budi/sites/api/.venv || exit 1; pip install -r requirements.txt");
     }
 
@@ -891,6 +1084,10 @@ mod tests {
     #[ignore]
     fn dump_app_samples() {
         let dir = std::env::var("COCKPIT_RENDER_DIR").expect("COCKPIT_RENDER_DIR");
+        // the target's systemd (`systemctl --version`) and web group: COCKPIT_SYSTEMD=239 for Rocky 8
+        let sd: u32 = std::env::var("COCKPIT_SYSTEMD").ok().and_then(|v| v.parse().ok()).unwrap_or(249);
+        let web_group = std::env::var("COCKPIT_WEB_GROUP").unwrap_or_else(|_| "www-data".into());
+        let pyv = std::env::var("COCKPIT_PY_VERSION").unwrap_or_else(|_| "3.10".into());
         let w = |rel: &str, text: &str| {
             let p = std::path::Path::new(&dir).join(rel.trim_start_matches('/'));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -898,15 +1095,15 @@ mod tests {
         };
         let mut node = AppSpec { start: "node server.js".into(), port: 20001, build: Some("npm install --no-audit --no-fund".into()), health_path: Some("/health".into()), ..Default::default() };
         node.env.insert("GREETING".into(), "hello \"world\" $HOME".into());
-        let py = AppSpec { runtime: AppRuntime::Python, version: Some("3.10".into()), start: "python -m http.server ${PORT} --bind 127.0.0.1".into(), port: 20002, build: Some("pip --version".into()), ..Default::default() };
+        let py = AppSpec { runtime: AppRuntime::Python, version: Some(pyv.clone()), start: "python -m http.server ${PORT} --bind 127.0.0.1".into(), port: 20002, build: Some("pip --version".into()), ..Default::default() };
         let go = AppSpec { runtime: AppRuntime::Go, version: None, start: "./server".into(), port: 20003, ..Default::default() };
-        let spy = AppSpec { runtime: AppRuntime::Python, version: Some("3.10".into()), start: "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 20099)); print(\"BOUND\")'".into(), shell: false, port: 20004, restart: RestartPolicy::OnFailure, ..Default::default() };
+        let spy = AppSpec { runtime: AppRuntime::Python, version: Some(pyv.clone()), start: "python3 -c 'import socket; s=socket.socket(); s.bind((\"127.0.0.1\", 20099)); print(\"BOUND\")'".into(), shell: false, port: 20004, restart: RestartPolicy::OnFailure, ..Default::default() };
         let snoop = AppSpec { runtime: AppRuntime::Binary, version: None, start: "cat /var/www/users/ali/sites/secret/key.txt".into(), port: 20005, restart: RestartPolicy::OnFailure, ..Default::default() };
         for (site, owner, s) in [("nodeapp", "budi", &node), ("pyapp", "budi", &py), ("goapp", "budi", &go), ("bindtest", "budi", &spy), ("snoop", "budi", &snoop)] {
-            w(&unit_path(site), &render_unit(owner, site, s).unwrap());
+            w(&unit_path(site), &render_unit(owner, site, s, sd).unwrap());
             w(&env_path(site), &render_env(s));
             if s.build.is_some() {
-                let a = build_args(owner, site, s, &format!("cockpit-build-{site}-1")).unwrap();
+                let a = build_args(owner, site, s, &format!("neximus-build-{site}-1"), sd).unwrap();
                 w(&format!("/build/{site}.args"), &a.join("\n"));
             }
         }
@@ -931,8 +1128,8 @@ mod tests {
             app: Some(node.clone()),
         };
         site.check().unwrap();
-        w("/etc/nginx/cockpit/sites/nodeapp.conf", &crate::render::site_config(&site, &crate::render::Ctx::default()));
-        // the same app in Unix-socket mode: nginx proxies to unix:/run/cockpit-apps/sockapp/app.sock
+        w("/etc/nginx/neximus/sites/nodeapp.conf", &crate::render::site_config(&site, &crate::render::Ctx::default()));
+        // the same app in Unix-socket mode: nginx proxies to root's link unix:/run/neximus-apps/sockapp.sock
         let mut sock = site.clone();
         sock.id = 91;
         sock.name = "sockapp".into();
@@ -940,22 +1137,38 @@ mod tests {
         sock.app = Some(AppSpec { listen: ListenMode::Socket, port: 20006, ..node.clone() });
         sock.check().unwrap();
         let conf = crate::render::site_config(&sock, &crate::render::Ctx::default());
-        assert!(conf.contains("proxy_pass http://unix:/run/cockpit-apps/sockapp/app.sock:;"), "{conf}");
-        w("/etc/nginx/cockpit/sites/sockapp.conf", &conf);
-        w(&unit_path("sockapp"), &render_unit("budi", "sockapp", sock.app.as_ref().unwrap()).unwrap());
-        w(&tmpfiles_path("sockapp"), &render_tmpfiles("budi", "sockapp", "www-data"));
+        assert!(conf.contains("proxy_pass http://unix:/run/neximus-apps/sockapp.sock:;"), "{conf}");
+        w("/etc/nginx/neximus/sites/sockapp.conf", &conf);
+        w(&unit_path("sockapp"), &render_unit("budi", "sockapp", sock.app.as_ref().unwrap(), sd).unwrap());
+        w(&tmpfiles_path("sockapp"), &render_tmpfiles("budi", "sockapp", &web_group));
+        // a Python app in socket mode (stdlib only: http.server on a Unix socket), for a live start on any target
+        let pysock = AppSpec {
+            listen: ListenMode::Socket,
+            port: 20007,
+            shell: false,
+            start: r#"python -c "import http.server as h,socketserver as s,os; R=type('R',(h.SimpleHTTPRequestHandler,),{'address_string':lambda self:'unix'}); s.UnixStreamServer(os.environ['SOCKET'],R).serve_forever()""#.into(),
+            ..py.clone()
+        };
+        pysock.check().unwrap();
+        w(&unit_path("pysock"), &render_unit("budi", "pysock", &pysock, sd).unwrap());
+        w(&tmpfiles_path("pysock"), &render_tmpfiles("budi", "pysock", &web_group));
+        w(&env_path("pysock"), &render_env(&pysock));
     }
 
     #[test]
     fn port_owner() {
-        assert_eq!(unit_from_cgroup("0::/system.slice/cockpit-app-shop.service\n").as_deref(), Some("cockpit-app-shop.service"));
+        assert_eq!(unit_from_cgroup("0::/system.slice/neximus-app-shop.service\n").as_deref(), Some("neximus-app-shop.service"));
         assert_eq!(unit_from_cgroup("0::/user.slice/user-1000.slice/session-3.scope").as_deref(), Some("session-3.scope"));
         assert_eq!(unit_from_cgroup("0::/"), None);
+        assert_eq!(site_of_unit("neximus-app-shop.service").as_deref(), Some("shop"));
         assert_eq!(site_of_unit("cockpit-app-shop.service").as_deref(), Some("shop"));
-        assert_eq!(site_of_unit("cockpit-build-shop-1.service"), None);
+        assert_eq!(unit_name("shop"), "neximus-app-shop.service");
+        assert_eq!(unit_path("shop"), "/etc/systemd/system/neximus-app-shop.service");
+        assert_eq!(tmpfiles_path("shop"), "/etc/tmpfiles.d/neximus-app-shop.conf");
+        assert_eq!(site_of_unit("neximus-build-shop-1.service"), None);
         assert_eq!(classify("shop", None), PortOwner::None);
-        assert_eq!(classify("shop", Some("0::/system.slice/cockpit-app-shop.service")), PortOwner::App);
-        let other = classify("shop", Some("0::/system.slice/cockpit-app-evil.service"));
+        assert_eq!(classify("shop", Some("0::/system.slice/neximus-app-shop.service")), PortOwner::App);
+        let other = classify("shop", Some("0::/system.slice/neximus-app-evil.service"));
         assert_eq!(other, PortOwner::OtherApp { site: "evil".into() });
         assert_eq!(other.conflict().as_deref(), Some("app:evil"));
         let foreign = classify("shop", Some("0::/system.slice/php8.3-fpm.service"));
@@ -968,6 +1181,126 @@ mod tests {
         assert_eq!(conflict_step(Some("app:evil"), Some("other:x.service")), ConflictStep::Raise("other:x.service".into()));
         assert_eq!(conflict_step(Some("app:evil"), None), ConflictStep::Clear);
         assert_eq!(conflict_step(None, None), ConflictStep::Nothing);
+    }
+
+    /// The sandbox keys a unit / a build may carry on systemd `v`.
+    fn keys(lines: &[String]) -> Vec<String> {
+        lines.iter().map(|l| l.split_once('=').map(|(k, _)| k.to_string()).unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn systemd_versions() {
+        let full = sandbox("budi", "shop");
+        // 249 (Ubuntu 22.04), 252 (Debian 12, RHEL 9), 255 (Ubuntu 24.04), 257 (RHEL 10), unknown: unchanged
+        for v in [0, 249, 252, 255, 257, 262] {
+            assert_eq!(sandbox_for("budi", "shop", v, Target::UnitFile), full, "unit file on {v}");
+            assert_eq!(sandbox_for("budi", "shop", v, Target::Transient), full, "transient on {v}");
+        }
+        // 239 (RHEL 8) unit file: what `systemd-analyze verify` reports unknown is gone, replaced by a syscall filter
+        let u = sandbox_for("budi", "shop", 239, Target::UnitFile);
+        let k = keys(&u);
+        for gone in ["ProtectKernelLogs", "ProtectClock", "ProtectHostname", "ProtectProc"] {
+            assert!(!k.contains(&gone.to_string()), "{gone} on 239: {u:?}");
+        }
+        for kept in ["RestrictSUIDSGID", "LockPersonality", "TemporaryFileSystem", "ProtectSystem", "RestrictNamespaces", "UMask"] {
+            assert!(k.contains(&kept.to_string()), "{kept} on 239");
+        }
+        assert_eq!(&u[u.len() - 2..], &["SystemCallFilter=~syslog @clock sethostname setdomainname".to_string(), "SystemCallErrorNumber=EPERM".into()]);
+        // 239 transient: systemd-run of RHEL 8 also refuses RestrictSUIDSGID= and LockPersonality=
+        let b = keys(&sandbox_for("budi", "shop", 239, Target::Transient));
+        assert!(!b.contains(&"RestrictSUIDSGID".to_string()) && !b.contains(&"LockPersonality".to_string()));
+        assert!(b.contains(&"SystemCallFilter".to_string()) && b.contains(&"NoNewPrivileges".to_string()));
+        // in between (not a target, upstream versions): 245 knows ProtectClock but not ProtectProc
+        let m = sandbox_for("budi", "shop", 245, Target::Transient);
+        assert!(m.contains(&"ProtectClock=yes".to_string()) && !keys(&m).contains(&"ProtectProc".to_string()));
+        assert!(!m.iter().any(|l| l.starts_with("SystemCallFilter")), "nothing to replace on 245: {m:?}");
+        let h = sandbox_for("budi", "shop", 243, Target::UnitFile);
+        assert!(h.contains(&"SystemCallFilter=~syslog @clock".to_string()), "{h:?}");
+        assert!(supported("SocketBindDeny=any", 249, Target::UnitFile) && !supported("SocketBindDeny=any", 248, Target::UnitFile));
+        assert!(supported("Whatever=1", 1, Target::Transient));
+    }
+
+    #[test]
+    fn unit_on_systemd_239() {
+        let s = spec();
+        let new = render_unit("budi", "shop", &s, 249).unwrap();
+        // Debian/Ubuntu (≥ 249) and an unknown version: the same text
+        for v in [0, 252, 255, 257] {
+            assert_eq!(render_unit("budi", "shop", &s, v).unwrap(), new);
+        }
+        let old = render_unit("budi", "shop", &s, 239).unwrap();
+        for gone in ["SocketBind", "ProtectProc", "ProtectClock", "ProtectHostname", "ProtectKernelLogs"] {
+            assert!(!old.contains(gone), "{gone}: {old}");
+        }
+        assert!(old.contains("SystemCallFilter=~syslog @clock sethostname setdomainname\nSystemCallErrorNumber=EPERM\n"), "{old}");
+        assert!(old.contains("MemoryMax=512M\nCPUQuota=100%\nTasksMax=512\n") && old.contains("RestrictSUIDSGID=yes"));
+        // 239 applies UMask= to the mount points inside TemporaryFileSystem=: the umask comes from a shell instead
+        assert!(!old.contains("UMask="), "{old}");
+        assert!(old.contains("ExecStart=/bin/sh -c \"umask 0027 && exec \\\"$$@\\\"\" sh /usr/bin/env -- \"node\" \"server.js\"\n"), "{old}");
+        assert!(new.contains("UMask=0027\n") && new.contains("ExecStart=/usr/bin/env -- \"node\" \"server.js\"\n"));
+        // socket mode on 239: the socket folder stays writable, umask 0007 for the socket
+        let sock = render_unit("budi", "shop", &AppSpec { listen: ListenMode::Socket, ..spec() }, 239).unwrap();
+        assert!(sock.contains("ReadWritePaths=/run/neximus-apps/shop\n\n[Install]") && !sock.contains("UMask="), "{sock}");
+        assert!(sock.contains("ExecStart=/bin/sh -c \"umask 0007 && exec \\\"$$@\\\"\" sh /usr/bin/env -- "), "{sock}");
+        let mut sh = spec();
+        sh.shell = true;
+        sh.start = "npm start".into();
+        let u = render_unit("budi", "shop", &sh, 239).unwrap();
+        assert!(u.contains("ExecStart=/bin/sh -c \"umask 0027 && exec \\\"$$@\\\"\" sh /bin/sh -c \"npm start\"\n"), "{u}");
+    }
+
+    #[test]
+    fn build_on_systemd_239() {
+        let mut s = spec();
+        s.build = Some("npm ci".into());
+        let new = build_args("budi", "shop", &s, "neximus-build-shop-1", 249).unwrap();
+        assert!(new.contains(&"--working-directory=/var/www/users/budi/sites/shop".to_string()));
+        assert!(new.contains(&"--property=ProtectProc=invisible".to_string()) && new.contains(&"--property=LockPersonality=yes".to_string()));
+        assert_eq!(build_args("budi", "shop", &s, "neximus-build-shop-1", 0).unwrap(), new);
+        assert_eq!(build_args("budi", "shop", &s, "neximus-build-shop-1", 257).unwrap(), new);
+        let old = build_args("budi", "shop", &s, "neximus-build-shop-1", 239).unwrap();
+        // systemd-run 239 has no --working-directory and refuses these properties
+        assert!(old.contains(&"--property=WorkingDirectory=/var/www/users/budi/sites/shop".to_string()), "{old:?}");
+        assert!(!old.iter().any(|a| a.starts_with("--working-directory")));
+        for gone in ["ProtectProc", "ProtectClock", "ProtectHostname", "ProtectKernelLogs", "RestrictSUIDSGID", "LockPersonality"] {
+            assert!(!old.iter().any(|a| a.starts_with(&format!("--property={gone}="))), "{gone}");
+        }
+        assert!(old.contains(&"--property=SystemCallFilter=~syslog @clock sethostname setdomainname".to_string()));
+        assert!(old.contains(&"--property=MemoryMax=1024M".to_string()) && old.contains(&"--property=TemporaryFileSystem=/var/www/users:ro".to_string()));
+        assert_eq!(&old[old.len() - 3..], &["/bin/sh".to_string(), "-c".into(), "umask 0027; npm ci".into()]);
+        assert!(!old.iter().any(|a| a.starts_with("--property=UMask=")) && new.contains(&"--property=UMask=0027".to_string()));
+        assert_eq!(run_working_directory("/x", 240), "--working-directory=/x");
+    }
+
+    #[test]
+    fn cgroup_v1_listener() {
+        // /proc/<pid>/cgroup on cgroup v1 (RHEL 8 before the switch): one line per hierarchy, some at the slice only
+        let v1 = "12:pids:/system.slice/neximus-app-shop.service\n11:cpuset:/\n4:memory:/system.slice/neximus-app-shop.service\n1:name=systemd:/system.slice/neximus-app-shop.service\n";
+        assert_eq!(unit_from_cgroup(v1).as_deref(), Some("neximus-app-shop.service"));
+        assert_eq!(classify("shop", Some(v1)), PortOwner::App);
+        let session = "11:cpuset:/\n4:memory:/user.slice\n1:name=systemd:/user.slice/user-1000.slice/session-3.scope\n0::/user.slice/user-1000.slice/session-3.scope";
+        assert_eq!(unit_from_cgroup(session).as_deref(), Some("session-3.scope"));
+    }
+
+    #[test]
+    fn venv_per_family() {
+        assert_eq!(venv_probe(Family::Debian, "3.10"), VenvProbe::File("/usr/lib/python3.10/ensurepip/__init__.py".into()));
+        assert_eq!(venv_probe(Family::Rhel, "3.11"), VenvProbe::Import);
+        assert_eq!(venv_probe(Family::Arch, "3.13"), VenvProbe::Import);
+        assert_eq!(venv_packages(Family::Debian, "3.12", None), vec!["python3.12-venv"]);
+        // RHEL: <owner of /usr/bin/python3.X>-pip-wheel (+ setuptools before 3.12), as python3.X-libs requires them
+        assert_eq!(venv_packages(Family::Rhel, "3.11", Some("python3.11")), vec!["python3.11-pip-wheel", "python3.11-setuptools-wheel"]);
+        assert_eq!(venv_packages(Family::Rhel, "3.9", Some("python39")), vec!["python39-pip-wheel", "python39-setuptools-wheel"]);
+        assert_eq!(venv_packages(Family::Rhel, "3.9", Some("python3")), vec!["python3-pip-wheel", "python3-setuptools-wheel"]);
+        assert_eq!(venv_packages(Family::Rhel, "3.12", Some("python3.12")), vec!["python3.12-pip-wheel"]);
+        assert_eq!(venv_packages(Family::Rhel, "3.6", Some("python36")), vec!["python3-pip-wheel", "python3-setuptools-wheel"]);
+        assert!(VENV_PROBE.contains("_get_packages") && VENV_PROBE.contains("_WHEEL_DIR") && !VENV_PROBE.contains('"'));
+        assert!(venv_packages(Family::Rhel, "3.12", None).is_empty());
+        assert_eq!(venv_packages(Family::Arch, "3.13", Some("python")), vec!["python"]);
+        assert!(venv_packages(Family::Arch, "3.13", Some("")).is_empty());
+        // the interpreter path is the same everywhere
+        let p = AppSpec { runtime: AppRuntime::Python, version: Some("3.11".into()), ..spec() };
+        assert_eq!(p.python_bin().as_deref(), Some("/usr/bin/python3.11"));
     }
 
     #[test]

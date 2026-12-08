@@ -897,6 +897,13 @@ async fn swap(state: &AppState, d: &Docker, c: &Value, image: &str, job: &JobHan
         Ok(b) => b,
         Err(e) => return Swap::Failed(format!("Cannot rebuild the container configuration: {e}")),
     };
+    if was_running {
+        // security review X1: the new container resolves the bind sources again when it starts
+        let owner = crate::routes::docker::load_owners(state).await.ok().and_then(|o| o.owner_of(&c["Config"]["Labels"], &name));
+        if let Err(e) = crate::routes::docker::recheck_binds(state, "docker-update", owner.as_deref(), crate::routes::docker::bind_sources(c)).await {
+            return Swap::Failed(e.message);
+        }
+    }
     let urls = proxy_urls(state, std::slice::from_ref(&name)).await;
     let before = if was_running { probe_all(&urls).await } else { HashMap::new() };
     let aside = format!("{name}-cockpit-old-{}", crate::util::now());
@@ -1350,6 +1357,7 @@ async fn stack_update_job(
         }
         return Ok(RunEnd { status: "ok", new_image: None, rollback_tag: None, error: None, result: json!({"updated": []}) });
     }
+    stacks::recheck_binds(state, &user.username, row, file).await?;
     let mut up = compose(row, file, None);
     up.args(["up", "-d", "--no-deps"]).args(&changed);
     job.log(format!("docker compose -p {} up -d --no-deps {}", row.name, changed.join(" ")));
@@ -1375,9 +1383,14 @@ async fn stack_update_job(
                     job.log(format!("Cannot retag {image}: {e}"));
                 }
             }
-            let mut back = compose(row, file, None);
-            back.args(["up", "-d", "--pull", "never", "--no-deps"]).args(&changed);
-            let r = stacks::run_logged(back, job).await;
+            let r = match stacks::recheck_binds(state, &user.username, row, file).await {
+                Ok(()) => {
+                    let mut back = compose(row, file, None);
+                    back.args(["up", "-d", "--pull", "never", "--no-deps"]).args(&changed);
+                    stacks::run_logged(back, job).await
+                }
+                Err(e) => Err(e),
+            };
             let note = match r {
                 Ok(()) => match health_all(&d, &row.name, &changed, &HashMap::new(), job).await {
                     Ok(()) => "the previous images run again".to_string(),
@@ -1436,6 +1449,7 @@ async fn rollback_stack(State(state): State<AppState>, user: CurrentUser, header
             tag(&d, &current, &keep).await?;
             j.log(format!("Current image saved as {keep}"));
             tag(&d, &req.tag, &image).await?;
+            stacks::recheck_binds(&st, &user.username, &row, &file).await?;
             let mut up = compose(&row, &file, None);
             up.args(["up", "-d", "--pull", "never", "--no-deps", &service]);
             stacks::run_logged(up, &j).await?;

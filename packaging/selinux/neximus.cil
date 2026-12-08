@@ -1,0 +1,12 @@
+; Neximus Cockpit: the SELinux rules the RHEL targeted policy has no boolean or file context for.
+; Installed by scripts/lib/selinux.sh as the module "neximus" (semodule -i; CIL needs no selinux-policy-devel).
+; Everything else is file contexts, port labels and booleans (docs/SELINUX.md). Add a rule only for a denial seen
+; in `ausearch -m AVC,USER_AVC` on a real enforcing host, never from `audit2allow -a` wholesale.
+
+; nginx (httpd_t) proxies app sites that listen on a Unix socket (/run/neximus-apps/<site>/app.sock). The apps
+; run from units in /etc/systemd/system with a bin_t/usr_t program, so as unconfined_service_t.
+(allow httpd_t unconfined_service_t (unix_stream_socket (connectto)))
+
+; Dovecot's auth workers (dovecot_auth_t) read the mail account database /www/vmail/postfixadmin.db (etc_t). The
+; stock policy lets only dovecot_t pass through mail_spool_t folders, so /www/vmail must be searchable for them.
+(allow dovecot_auth_t mail_spool_t (dir (getattr search)))

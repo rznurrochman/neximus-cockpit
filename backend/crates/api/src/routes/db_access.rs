@@ -596,11 +596,17 @@ async fn remote(State(state): State<AppState>, user: CurrentUser, Query(q): Quer
         "listening_public": listening_public,
         "tls": { "enabled": st["tls"]["enabled"].as_bool().unwrap_or(false), "ca_fingerprint": st["tls"]["fingerprint"] },
         "rules": by.into_iter().map(|(source, users)| json!({"source": source, "users": users})).collect::<Vec<_>>(),
-        "firewall_ok": st["ufw_active"].as_bool().unwrap_or(false) && wanted == actual,
-        "firewall_active": st["ufw_active"],
+        "firewall_ok": firewall_active(&st).unwrap_or(false) && wanted == actual,
+        "firewall_active": firewall_active(&st),
+        "firewall_backend": st.get("firewall_backend").cloned().unwrap_or_else(|| json!(cockpit_proto::platform::host().firewall().as_str())),
         "restart_required": restart_required(e, !wanted.is_empty()).await,
         "public_host": crate::routes::admin::get_setting(&state, "public_ipv4").await,
     })))
+}
+
+/// The agent's `firewall_active` (ufw or firewalld; agents of release 0.1 answer `ufw_active`).
+fn firewall_active(st: &Value) -> Option<bool> {
+    st.get("firewall_active").and_then(|v| v.as_bool()).or_else(|| st.get("ufw_active").and_then(|v| v.as_bool()))
 }
 
 async fn ca_pem(State(state): State<AppState>, user: CurrentUser, Query(q): Query<EngineQ>) -> AppResult<Response> {
@@ -622,6 +628,16 @@ async fn ca_pem(State(state): State<AppState>, user: CurrentUser, Query(q): Quer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firewall_state_of_agent_answer() {
+        // agent 0.2 (ufw or firewalld)
+        assert_eq!(firewall_active(&json!({"firewall_active": true, "ufw_active": true, "firewall_backend": "firewalld"})), Some(true));
+        assert_eq!(firewall_active(&json!({"firewall_active": false, "ufw_active": false})), Some(false));
+        // agent 0.1
+        assert_eq!(firewall_active(&json!({"ufw_active": true})), Some(true));
+        assert_eq!(firewall_active(&json!({})), None);
+    }
 
     #[test]
     fn auth_clause() {

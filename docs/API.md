@@ -77,6 +77,7 @@ type Job = { id: string; kind: string; status: 'running'|'done'|'error'; lines: 
 | GET | `/api/system/stats` | `Stats` (below) |
 | WS | `/api/ws/stats` | pushes `Stats` every 2 s |
 | GET | `/api/dashboard` | `{stats: Stats, usage: Usage, counts: {websites, proxies, certificates, databases, ftp, containers_running, containers_total, stacks, cron}, expiring_certs: Certificate[], services: Service[] /* admin */}` |
+| GET | `/api/system/platform` (any signed-in user) | `PlatformInfo` (docs/PLATFORMS.md "Wire contracts"): `{family: 'debian'\|'rhel'\|'arch', id, id_like, version_id, major, codename, stream, pretty, supported, unsupported_reason, pkg: 'apt'\|'dnf'\|'pacman', firewall: 'ufw'\|'firewalld', auto_updates: 'unattended'\|'dnf_automatic'\|'notify_only', php, ftp, web_user, selinux_applicable, features: {feature: boolean}, units: {logical: unit}, php_versions: string[], facts: {systemd, selinux, cgroup_v2, php_slots, kernel}\|null}` |
 | GET | `/api/system/services` (admin) | `Service[] = {name, label, active: 'active'|'inactive'|'failed'|'missing', enabled: boolean, controllable: boolean}` |
 | POST | `/api/system/services/{name}/{start\|stop\|restart\|reload\|enable\|disable}` (admin) | → 204 |
 | POST | `/api/system/packages` (admin) | `{component: {name:'php', version:'8.3'} \| {name:'mariadb'} ...}` → `{job_id}` |
@@ -150,7 +151,7 @@ type Job = { id: string; kind: string; status: 'running'|'done'|'error'; lines: 
 
 ## FTP
 
-`GET/POST /api/ftp` (POST `{login, password, dir, owner_id?}`), `PUT /api/ftp/{id}` (`{password?, dir?, enabled?, note?}`), `DELETE /api/ftp/{id}`. Response `FtpAccount`. `GET /api/ftp/info` → `{host, port: 21, passive_ports}`.
+`GET/POST /api/ftp` (POST `{login, password, dir, owner_id?}`), `PUT /api/ftp/{id}` (`{password?, dir?, enabled?, note?}`), `DELETE /api/ftp/{id}`. Response `FtpAccount`. `GET /api/ftp/info` → `{host, port: 21, passive_ports: "39000-40000"}` (the passive range the server announces and the firewall opens; the same range on every family since the RHEL/Arch port, also Debian).
 
 ## Files (root = the user's home; admins may pass `scope=server` for `/`)
 
@@ -160,6 +161,10 @@ type Job = { id: string; kind: string; status: 'running'|'done'|'error'; lines: 
 | GET | `/api/files/content?path=` | `{path, content, size, binary: boolean}` (≤ 5 MB, text) |
 | PUT | `/api/files/content` | `{path, content}` |
 | POST | `/api/files/mkdir` · `/delete` · `/rename` · `/copy` · `/chmod` · `/extract` · `/compress` | `{path}` · `{paths}` · `{from,to}` · `{from,to}` · `{path,mode,recursive}` · `{path,dest}` · `{paths,dest,format:'zip'|'tar_gz'|'tar_zst'}` |
+
+`/extract` handles `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, as the owner's Linux user. A `.7z`
+is listed first and refused when an entry has an absolute path, a `..` component, a symlink or a device/fifo/socket
+entry; password-protected archives are refused. 7-Zip (`7zip`; EPEL 8: `p7zip p7zip-plugins`) is installed on first use.
 | POST | `/api/files/upload?path=dir` | multipart, one or more `file` parts |
 | GET | `/api/files/download?path=` | the file (attachment) |
 
@@ -214,9 +219,12 @@ mounts outside `/var/www/users/<owner>/`; CPU/memory limits from `Permissions`; 
 
 ## Firewall (admin)
 
-`GET /api/firewall` → `{installed, active, rules: [{number, to, action, from, comment}]}`,
+`GET /api/firewall` → `{installed, active, rules: [{number, id?, to, action, from, comment}], backend: 'ufw'|'firewalld',
+supports_limit: boolean, zone?: string}` (`zone` and the rule `id` only on firewalld; `supports_limit` false on firewalld, so the UI
+hides `limit`),
 `POST /api/firewall/rules` `{action: 'allow'|'deny'|'limit', port, proto: 'tcp'|'udp'|'any', from?, comment?}`,
-`DELETE /api/firewall/rules/{number}`, `POST /api/firewall/enable` `{enabled}`.
+`DELETE /api/firewall/rules/{number}?id=<rule id>` (`id` optional, from the listing: firewalld refuses a stale number whose rule
+changed meanwhile; old clients that send only the number keep working), `POST /api/firewall/enable` `{enabled}`.
 
 ---
 
@@ -268,7 +276,7 @@ type WafEvent = { time: number; ip: string; site: string; host: string; method: 
 - `PUT /api/notifications/settings` `{telegram_bot_token?, telegram_chat_id?, events?, thresholds?, quiet?}` → same as GET
 - `POST /api/notifications/test` → `{ok: true}` or 422 with Telegram's error
 - `GET /api/notifications/log?limit=100` → `[{id, event, title, body, status, error, created_at}]`
-- CLI for scripts: `cockpit notify --event migration "text"` (sends when Telegram is configured; exit 0 otherwise too)
+- CLI for scripts: `neximus notify --event migration "text"` (sends when Telegram is configured; exit 0 otherwise too)
 
 ## Metrics history & traffic (`routes/metrics.rs`)
 
@@ -346,7 +354,9 @@ Sampling: every 5 s from cgroup v2 files (cpu.stat, memory.current/max, io.stat,
 container's main process (host-network containers: no per-container network → `net_host: true`, rates null). Owner-filtered like
 the container list. `cpu_pct`: 100 = one full core.
 
-- `GET /api/docker/monitor` → `{interval: 5, time, host: {cores, mem_total}, containers: [Mon], stacks: [StackMon]}`
+- `GET /api/docker/monitor` → `{interval: 5, time, host: {cores, mem_total}, containers: [Mon], stacks: [StackMon], metrics_unavailable?: string}`
+  (`metrics_unavailable`: only on a cgroup v1 host, e.g. RHEL 8 before the switch — the English reason, translated by the UI; CPU,
+  memory, disk and pid figures are then null, network/restarts/OOM still work)
   `Mon = {id, name, stack: string|null, owner: string|null, state, uptime_s, restarts, cpu_pct, cpu_limit_cores: number|null,
   mem_bytes, mem_limit_bytes: number|null, mem_pct: number|null /* of limit, else of host */, disk_read_bps, disk_write_bps,
   net_rx_bps: number|null, net_tx_bps: number|null, net_host: boolean, pids, spark: {cpu: number[], mem: number[]} /* last 60 samples = 5 min */}`
@@ -422,7 +432,7 @@ Cockpit owns one drop-in: MariaDB `/etc/mysql/mariadb.conf.d/99-cockpit.cnf` (`[
   write drop-in (backup kept), validate config (MariaDB: `mariadbd --defaults-file=<tmp merged> --help --verbose`
   must exit 0 / PostgreSQL: `postgres -C` per key), `SET GLOBAL` / `pg_reload_conf()` for dynamic keys; restart now →
   if the server does not come back within 60 s restore the old drop-in and start again (error reports the log tail).
-  `schedule` = next 01:00 Asia/Jakarta via a transient systemd timer `cockpit-db-restart-<engine>`.
+  `schedule` = next 01:00 Asia/Jakarta via a transient systemd timer `neximus-db-restart-<engine>`.
 - `GET/PUT /api/databases/tuning/raw` `{engine, content}` (the drop-in only, ≤ 64 KB, same validation & restart choice; PUT
   body also has `restart`).
 - `POST /api/databases/restart` `{engine, when: 'now'|'schedule'}` · `DELETE /api/databases/restart?engine=` cancels the schedule.
@@ -455,7 +465,7 @@ type DbUser = { id; owner_id; owner; engine; username; host /* always 'localhost
 - `GET /api/databases/remote?engine=` → `{engine, port, bind_address, listening_public: boolean, tls: {enabled, ca_fingerprint},
   rules: [{source, users: string[]}], firewall_ok: boolean, restart_required: boolean}`
 - Firewall is derived, never edited by hand: the union of all `remote_hosts` of the engine becomes ufw rules
-  `allow from <source> to any port <port> proto tcp comment 'cockpit-db-<engine>'` (agent op reconciles: adds missing, deletes
+  `allow from <source> to any port <port> proto tcp comment 'neximus-db-<engine>'` (rules tagged `cockpit-db-<engine>` by release 0.1 count as the panel's too; agent op reconciles: adds missing, deletes
   stale ones with that comment only). No hosts → no rules (port closed). The first remote host also sets `bind-address = 0.0.0.0`
   (pg `listen_addresses='*'`) in the drop-in, which needs a restart → response `{restart_required: true}` and the UI asks
   now / 01:00 like tuning (`POST /api/databases/restart`).
@@ -488,12 +498,12 @@ type DbUser = { id; owner_id; owner; engine; username; host /* always 'localhost
 - `GET /api/databases/remote` also returns `firewall_active` and `public_host`; `rules` list only the caller's users for tenants.
   MariaDB listens on `0.0.0.0` (all sources IPv4) or `*`; TLS files in `/etc/mysql/cockpit-ssl` (PostgreSQL
   `/etc/postgresql/cockpit-ssl`). Removing the last source removes the panel's listen override (base config applies again)
-  and every `cockpit-db-<engine>` ufw rule.
+  and every `neximus-db-<engine>` (or 0.1 `cockpit-db-<engine>`) ufw rule.
 - Processes (PostgreSQL): `command` = activity state (active / idle / idle in transaction), `state` = wait event.
 
 ## Full server backup (phase 7, admin)
 
-A **backup set** = one run, stored as a directory `/var/lib/cockpit/backups/full/<YYYYMMDD-HHMMSS>/` (root:root 0700, files 0600)
+A **backup set** = one run, stored as a directory `/var/lib/neximus/backups/full/<YYYYMMDD-HHMMSS>/` (root:root 0700, files 0600)
 with `manifest.json` + one archive per item. Existing per-item backups (`/api/backups`) stay as they are.
 
 Items (`kind` / archive name):
@@ -506,9 +516,9 @@ Items (`kind` / archive name):
   `"consistent": false` in the manifest)
 - `mail` → `mail-vmail.tar.zst` (/www/vmail or the configured maildir root), `mail-db.sql.zst` (postfixadmin DB, sqlite `.backup` or dump),
   `mail-config.tar.zst` (/etc/postfix, /etc/dovecot, /etc/rspamd, DKIM key dir, /etc/pki/dovecot)
-- `config` → `config.tar.zst`: /var/lib/cockpit/cockpit.db (sqlite online backup), /etc/cockpit (incl. secret.key), /etc/nginx,
+- `config` → `config.tar.zst`: /var/lib/neximus/cockpit.db (sqlite online backup), /etc/neximus (incl. secret.key), /etc/nginx,
   /etc/letsencrypt, /etc/php, /etc/mysql, /etc/postgresql, /etc/pure-ftpd, /etc/ufw, /etc/fail2ban, /etc/cron.d, /var/spool/cron,
-  /etc/ssh/sshd_config*, /etc/systemd/system/*.service of cockpit, /var/lib/cockpit-webmail, `dpkg --get-selections` and
+  /etc/ssh/sshd_config*, /etc/systemd/system/neximus*.service, /var/lib/neximus-webmail, `dpkg --get-selections` and
   `apt-mark showmanual` outputs, `docker network ls` json.
 
 `manifest.json` = `{version: 1, id, hostname, public_ipv4, cockpit_version, started_at, finished_at, status: 'ok'|'partial'|'error',
@@ -566,8 +576,13 @@ services and prints a health report; `--dry-run` lists what would happen. Never 
 
 - **Archive names:** MariaDB accounts `db-mariadb-users.sql.zst` (CREATE USER IF NOT EXISTS + GRANTs), PostgreSQL roles
   `db-postgres-globals.sql.zst`; the mail account database is an online SQLite copy `mail-db.sqlite.zst` (not SQL);
-  `config.tar.zst` also holds `cockpit-extra/` (cockpit.db and webmail.db online copies, dpkg-selections.txt,
-  apt-manual.txt, docker-networks.txt, info.json). Database containers: `cdb-<container>.sql.zst`.
+  `config.tar.zst` also holds `cockpit-extra/` (cockpit.db and webmail.db online copies, the package lists of the family —
+  Debian `dpkg-selections.txt` + `apt-manual.txt`, RHEL `rpm-packages.txt` + `dnf-userinstalled.txt` (+ `selinux-local.txt` =
+  `semanage export` when SELinux is on), Arch `pacman-explicit.txt` + `pacman-foreign.txt` — docker-networks.txt, info.json).
+- **Manifest `platform`** (sets made after the RHEL/Arch port): `{family, id, version_id, pretty}` of the server that made the set.
+  Absent in older sets (then `cockpit-extra/info.json`'s os-release decides, else Debian/Ubuntu). `restore-server.sh` reads it: a
+  set of another family is restored only with `--only databases,docker` (configuration, websites, mail and packages differ per
+  family). Database containers: `cdb-<container>.sql.zst`.
 - **Remote layout:** `<prefix>/<hostname>/<set>/<file>[.age]`, then `manifest.json[.age]`, then an unencrypted `index.json`
   (`{id, hostname, status, finished_at, encrypted, files: [{name, size}]}`) written last. A set without index.json is an
   incomplete upload (pruned after 3 days). `.age` files decrypt with the standard `age -d` CLI as well.
@@ -607,10 +622,10 @@ services and prints a health report; `--dry-run` lists what would happen. Never 
   (free < 2× last set) when `notify.failure`.
 - **Agent ops:** `full_backup_run|sets|delete|open|tree|extract|restore|fetch|remote_sets|verify|dest_test|ssh_key`.
 - **Disaster recovery:** `scripts/restore-server.sh` fetches with the release's own agent
-  (`cockpit-agent backup-fetch --spec FILE --out DIR [--set latest|ID] [--hostname H] [--list]`, spec file 0600:
+  (`neximus-agent backup-fetch --spec FILE --out DIR [--set latest|ID] [--hostname H] [--list]`, spec file 0600:
   `{"dest": {...}, "passphrase": ...}`), so neither curl nor the age CLI is needed; `--from s3|sftp|dir` or `--set-dir`,
   `--only config,databases,sites,mail,docker`, `--with-firewall` (ufw rules are NOT restored by default),
-  `--passphrase-file`, `--list`, `--dry-run`, `--force`, `--yes`. It keeps the new server's `/etc/cockpit/db.env`
+  `--passphrase-file`, `--list`, `--dry-run`, `--force`, `--yes`. It keeps the new server's `/etc/neximus/db.env`
   (fresh database logins) and restores the old `secret.key` + panel database.
 
 ## Web engines: Apache & OpenLiteSpeed behind nginx, PHP 8.5 (phase 8)
@@ -639,7 +654,7 @@ of) the configured web user.
   127.0.0.1 with the Host header (before), apply the new engine, wait for the backend, compare (after); any domain that turns into 5xx
   or 000 (or a 2xx/3xx that becomes 4xx) → automatic rollback to the previous engine, job error lists the differences. Audit logged.
 - `GET /api/websites/{id}/htaccess` → `{path, content, exists, engine_reads_it: boolean /* false for nginx */}` ·
-  `PUT` `{content}` (≤ 256 KB): previous file kept as `.htaccess.cockpit-bak` outside the web root? — no: kept in `/var/lib/cockpit/htaccess/<site>/`,
+  `PUT` `{content}` (≤ 256 KB): previous file kept as `.htaccess.cockpit-bak` outside the web root? — no: kept in `/var/lib/neximus/htaccess/<site>/`,
   the file is written as the tenant, then every domain is probed; a new 500 → previous content restored, 422 with the backend error
   log tail.
 - `PUT /api/websites/{id}/lscache` `{enabled}` · `POST /api/websites/{id}/lscache/purge` → `{ok}` (deletes the site's cache storage contents).
@@ -650,8 +665,8 @@ of) the configured web user.
   extensions: common mysql curl intl opcache imap imagick redis where available); `php` versions are now 7.4–**8.5** (8.5 listed, not
   installed by default). Removing apache/openlitespeed/lsphp is refused while a site uses it.
 - PHP settings (`/api/php…`) accept `?flavor=fpm|lsphp` (default fpm); for lsphp the ini lives in
-  `/usr/local/lsws/lsphp<XY>/etc/php/<v>/litespeed/php.ini` (+ `mods-available`/conf.d drop-in `99-cockpit.ini`), extensions are
-  the `lsphp<XY>-<ext>` packages, validation runs `lsphp<XY> -i`-style checks, and "reload" = OLS graceful restart. `GET /api/php` returns
+  `/usr/local/lsws/lsphp<XY>/etc/php/<v>/litespeed/php.ini` (+ `mods-available`/conf.d drop-in `99-cockpit.ini`; RHEL RPMs:
+  `lsphp<XY>/etc/php.ini` + `etc/php.d/`), extensions are the `lsphp<XY>-<ext>` packages (RHEL: PECL ones `lsphp<XY>-pecl-<ext>`), validation runs `lsphp<XY> -i`-style checks, and "reload" = OLS graceful restart. `GET /api/php` returns
   `{versions: [...{flavor}], available: [{version, flavor}]}`.
 
 ### Phase 8 as built (deviations and details for the frontend)
@@ -669,7 +684,7 @@ of) the configured web user.
 - `GET /api/web-engines` is readable by users with web hosting (to choose an engine; `status` is null for them) and adds `sites`.
 - `.htaccess`: `PUT` with empty content deletes the file; the answer is `{ok, checked: Probe[]}`; probes run only for enabled
   Apache/OpenLiteSpeed sites (nginx ignores .htaccess, `engine_reads_it: false`); a symlinked .htaccess is refused; the last 10
-  versions are kept in `/var/lib/cockpit/htaccess/<site>/`.
+  versions are kept in `/var/lib/neximus/htaccess/<site>/`.
 - Apache is the distro `apache2` (not the PPA). `.htaccess` may override AuthConfig, FileInfo, Indexes, Limit and
   `Options=Indexes,SymLinksIfOwnerMatch,MultiViews` — not `FollowSymLinks`/`ExecCGI` (a tenant's symlink could publish another
   tenant's files through the shared web group). `Options +FollowSymLinks` therefore answers 500, and the .htaccess editor puts the
@@ -767,7 +782,7 @@ role, active, inactive_reason}]`. Dashboard counts/usage stay owner-based.
 - **Transfer:** admin only. Preflight answers `{ok, checks, moves, needs_restart: false, restart_reason: null, linked: {ftp: [{id,
   login, dir}], cron: [{id, name}], certificates: [{id, name, moves}], backups: number, db_users: [{id, username, moves}]}}`;
   `POST /api/transfer` answers 422 with the same body plus `error` when a check fails. **Nothing restarts:** stacks live in
-  `/var/lib/cockpit/stacks/<creator>/<name>` (the folder stays; the owner label follows at the next `up`), and a container's
+  `/var/lib/neximus/stacks/<creator>/<name>` (the folder stays; the owner label follows at the next `up`), and a container's
   owner comes from the panel row first (the label of a running container cannot change), so `allow_restart` is accepted but
   unused. A container that belongs to a compose stack is refused (transfer the stack). Certificates move only when no other
   site/proxy uses them; a proxy aimed at the old owner's container gets a warning. Website moves are done by the agent op
@@ -785,7 +800,8 @@ wait ≤ 15 s for dovecot active + its IMAP/POP listeners + 127.0.0.1:4190; on f
 Admin sees every source; tenants see only logs of websites/containers they can access (viewer+) and their own audit entries.
 Sources are a fixed whitelist (no arbitrary paths/units):
 - `journal:<unit>` — nginx, php<v>-fpm, mariadb, postgresql, postfix, dovecot, rspamd, redis(-server), docker, containerd, pure-ftpd,
-  fail2ban, cockpit, cockpit-agent, cockpit-webmail, cron, ssh, apache2, lshttpd, ufw, kernel (`journal:kernel` = `-k`).
+  fail2ban, neximus-panel, neximus-agent, neximus-webmail, cron, ssh, apache2, lshttpd, ufw, kernel (`journal:kernel` = `-k`;
+  the 0.1 ids `cockpit`, `cockpit-agent`, `cockpit-webmail` still resolve, for saved alerts).
 - `file:<id>` — syslog, auth, kern, mail, mail.err, nginx-error, nginx-access, apt-history, apt-term, dpkg, letsencrypt, ufw, fail2ban
   (fixed paths under /var/log, rotated `.1` included when the range needs it).
 - `site:<id>:error|access` (existing site logs), `container:<name>` (docker logs with timestamps), `audit` (panel audit_log).
@@ -856,7 +872,13 @@ Access: owner/admin/manager → everything; operator → list/read/download only
 - `POST /api/docker/containers/{id}/files/mkdir` `{path}` · `POST /api/docker/containers/{id}/files/rename` `{from, to}` ·
   `DELETE /api/docker/containers/{id}/files?path=&recursive=0|1` (refuses `/`, `/proc`, `/sys`, `/dev`)
 - `GET /api/docker/containers/{id}/files/download?path=&token=` → file, or `<name>.tar.gz` for a directory
-Every write is audited (`container.file_write|upload|delete|rename|mkdir`).
+- `POST /api/docker/containers/{id}/files/extract` `{path, dest}` → `{dest, files, bytes, mount}`: unpacks a `.zip`, `.7z` or
+  `.tar*` of the container into one of its folders, running or stopped, with no unzip/7z needed in the image. Agent op
+  `container_extract`: `docker cp` copies the archive out to a throwaway `/var/tmp/neximus-cfx-*` folder, the listing is
+  checked (absolute paths, `..`, links, devices/fifos and content above min(16 GB, half the free space) are refused;
+  archive ≤ 4 GB), it is unpacked as `nobody`, and the files go back with `docker cp`, owned by the destination folder's
+  uid:gid (the folder itself is not changed). The throwaway folder is always removed.
+Every write is audited (`container.file_write|upload|delete|rename|mkdir|extract`).
 
 **Container file manager — implementation notes (as built)**
 - Listing / reading / writing / downloading follow symlinks (≤ 8 hops); responses then carry `resolved` (the real path). Delete and rename
@@ -944,25 +966,25 @@ only restrict that admin). Checked at login, refresh, passkey login and on **eve
 - `PUT /api/security/login/allowlist` `{enabled, rules}` → same (CIDR/IP validated, ≤ 200 rules). The change applies at once but stays
   **pending for 5 minutes**; if `POST /api/security/login/allowlist/confirm` is not called within that time (necessarily from an IP the
   new rules allow) the previous state comes back automatically. `POST /api/security/login/allowlist/cancel` reverts at once.
-- Emergency: `cockpit admin --allow-ip-reset` (as root on the server) disables the allowlist and drops a pending change.
+- Emergency: `neximus admin --allow-ip-reset` (as root on the server) disables the allowlist and drops a pending change.
 
 ### Security review fixes (phase 12, F4)
 - **Client IP behind nginx (X-Cockpit-Proxy).** The API now trusts `X-Real-IP` only when the peer is loopback **and** the request
-  carries `X-Cockpit-Proxy: <secret>` (constant-time compare). The secret (64 hex chars) lives in `/etc/cockpit/proxy.secret`
-  (0640 root:cockpit, inside the full-backup config archive). Every panel-facing vhost (panel port, panel domain, status-page
-  domains — all managed files in `/etc/nginx/cockpit/http/` that `proxy_pass` to the API port) sends it with `proxy_set_header`,
+  carries `X-Cockpit-Proxy: <secret>` (constant-time compare). The secret (64 hex chars) lives in `/etc/neximus/proxy.secret`
+  (0640 root:neximus, inside the full-backup config archive). Every panel-facing vhost (panel port, panel domain, status-page
+  domains — all managed files in `/etc/nginx/neximus/http/` that `proxy_pass` to the API port) sends it with `proxy_set_header`,
   which replaces any header of that name a client sends (verified with nginx 1.30). A local process talking to 127.0.0.1:7800
   directly (tenant PHP, an SSRF in a hosted site) is therefore just `127.0.0.1`: it cannot borrow another address for the
   allowlist or the login rate limits. All addresses are canonical (IPv4-mapped IPv6 → IPv4) in `client_ip`, the allowlist and
   the rate-limit keys.
 - **Upgrade without a blind window.** At every start the agent (`web::proxy_secret_upgrade`) creates the secret as
-  `/etc/cockpit/proxy.secret.pending` (0600), patches the managed http/ vhosts (insert or refresh the header after each
+  `/etc/neximus/proxy.secret.pending` (0600), patches the managed http/ vhosts (insert or refresh the header after each
   `proxy_pass http://127.0.0.1:<api_port>`), runs `nginx -t` + reload with rollback, and only then publishes
-  `/etc/cockpit/proxy.secret`. While that file does not exist the API behaves as before (X-Real-IP from loopback trusted); once it
+  `/etc/neximus/proxy.secret`. While that file does not exist the API behaves as before (X-Real-IP from loopback trusted); once it
   exists (re-read every 30 s) the header is required. A failed patch keeps the secret pending and retries at the next start.
   Fresh renders (`panel_config`, `panel_domain_config`, `status_page_config`) include the header once the secret is published.
 - **No loopback exemption** in the IP allowlist any more. Nothing on the server needs the API over HTTP for normal operation
-  (the `cockpit` CLI uses the database directly). Known HTTP callers: `scripts/migrate-aapanel.sh` phase `certs` (direct
+  (the `neximus` CLI uses the database directly). Known HTTP callers: `scripts/migrate-aapanel.sh` phase `certs` (direct
   `http://127.0.0.1:7800` with an API token) and manual `curl` checks through `https://127.0.0.1:7843`; with the allowlist enabled
   they need a rule for `127.0.0.1` (or run with the allowlist off).
 - **Passkeys only on the configured panel domain**: the RP ID must equal the `panel_domain` setting (Settings → Panel domain);
@@ -1046,7 +1068,7 @@ Endpoints:
   → `{title, description, state: 'operational'|'degraded'|'outage', updated_at, monitors: [{label, status: 'up'|'down'|'paused',
   uptime_24h, uptime_30d, uptime_90d, days: [{day, uptime|null}] /* 90 */}], incidents: [{label, started_at, ended_at, duration_s}] /* 14 days */}`.
   Only labels and states: never targets, addresses, errors or causes. 404 unless `public`. Cached 30 s; 120 requests per minute per IP.
-- Agent ops: `StatusPageVhostApply {domain, cert, slug}` / `StatusPageVhostRemove {domain}` → `/etc/nginx/cockpit/http/31-status-<domain>.conf`.
+- Agent ops: `StatusPageVhostApply {domain, cert, slug}` / `StatusPageVhostRemove {domain}` → `/etc/nginx/neximus/http/31-status-<domain>.conf`.
 
 ## Phase 12 — F1 Health & F14 Cleanup/Redis
 
@@ -1062,13 +1084,20 @@ All endpoints admin-only (`require_admin`); the ones marked † also refuse API 
   (warn only), `cert_expiry` (< 14 days warn, expired error), `services` (watched service not active), `disk` (> 85 % warn, > 95 %
   error), `fail2ban`, `ufw`, `security_updates` (pending security updates; the held-back critical packages are listed separately
   in `detail` as "manual"), `unattended` (auto security updates off), `reboot_required` (warn + its packages), `password_file`
-  (`/root/cockpit-admin-password.txt` exists), `disabled_sites` (disabled websites whose files are kept), `php_eol` (sites on a PHP
+  (`/root/neximus-admin-password.txt` exists), `disabled_sites` (disabled websites whose files are kept), `php_eol` (sites on a PHP
   version past its end of life = error, < 60 days = warn), `redis_legacy` (aaPanel Redis still in use, fix `redis_migrate`).
   Score = 100 − 15 per error − 5 per warn (floor 0); level = worst check.
 - `GET /api/health/updates` → `{unattended: {installed, enabled, dropin: boolean, blacklist: string[], default_blacklist: string[]},
   pending: [{package, version, suites, security: boolean, held: boolean}], reboot: {required, packages, auto_enabled, time: 'HH:MM',
-  scheduled_at: number|null, last: {at, status}|null}, apt_busy: boolean}`
-- `PUT /api/health/updates` `{enabled: boolean, blacklist: string[]}` → same as GET. Writes `/etc/apt/apt.conf.d/52cockpit-unattended`
+  scheduled_at: number|null, last: {at, status}|null}, apt_busy: boolean, mechanism: 'unattended'|'dnf_automatic'|'notify_only',
+  pkg: 'apt'|'dnf'|'pacman', family, pattern_syntax: 'regex'|'glob', checked_at: number|null}`. RHEL/Arch port: `unattended` keeps its
+  name on every family (`installed`/`enabled` describe dnf-automatic on RHEL, the notify-only check elsewhere); the blacklist is apt
+  regexes on Debian and dnf `exclude=` globs on RHEL (`pattern_syntax`); `checked_at` = last check of the notify-only families.
+  `PUT` on Rocky/Alma/RHEL writes `/etc/dnf/automatic.conf` (security updates, the excludes in `[base]`, no reboot by dnf-automatic)
+  and enables `dnf-automatic.timer`; on CentOS Stream / Arch nothing is applied automatically: `enabled: true` only makes sure the
+  check tools are installed, pending updates are listed and notified. Health check `selinux_setup` (RHEL, warn): the panel's SELinux rules are incomplete
+  (`problems` from the agent probe) — rerun install.sh or `scripts/lib/selinux.sh setup`.
+- `PUT /api/health/updates` `{enabled: boolean, blacklist: string[]}` → same as GET. Writes `/etc/apt/apt.conf.d/52neximus-unattended`
   (`APT::Periodic::Update-Package-Lists/Unattended-Upgrade`, `#clear` + `Unattended-Upgrade::Package-Blacklist` regexes,
   `Unattended-Upgrade::Automatic-Reboot "false"` — reboots are the panel's job), validated with `apt-config dump`, restored on failure.
   Blacklist entries: ≤ 50, 1-100 chars of `[A-Za-z0-9^$.*+_\-\[\]()|?\\]`. Default (owner decision): `^docker-ce`, `^containerd\.io$`,
@@ -1082,7 +1111,7 @@ All endpoints admin-only (`require_admin`); the ones marked † also refuse API 
   reboot is under way), `reboot_last` (JSON `{at, status: 'done'|'failed'|'postponed'|'skipped', detail}`), `health_notified_day`.
 - Automatic reboot (tasks): at `reboot_time` WIB, if `/var/run/reboot-required` exists: postpone by 15 min while a full backup /
   verify / fetch, a restore job, the Redis migration or apt/dpkg runs (until 05:00 WIB, then skip to the next day and say so);
-  otherwise Telegram `reboot_scheduled` ("Server reboot dalam 5 menit", packages) and a transient timer `cockpit-reboot` reboots after
+  otherwise Telegram `reboot_scheduled` ("Server reboot dalam 5 menit", packages) and a transient timer `neximus-reboot` reboots after
   5 minutes. After the boot (boot_id changed) Telegram `reboot_done` (uptime, failed services, health score); if the boot_id did not
   change 30 min later, `reboot_done` reports the failure.
 - Health watch (tasks, every 30 min): Telegram `health_degraded` once a day when the score is < 70 (lists error checks).
@@ -1094,9 +1123,9 @@ All endpoints admin-only (`require_admin`); the ones marked † also refuse API 
   Categories: `docker_dangling` (dangling images), `docker_unused_images` (not used by any container, running or stopped),
   `docker_build_cache`, `docker_unused_volumes` (never selected by default; a volume referenced by any container is never listed),
   `journal` (vacuum to 200 MB), `rotated_logs` (`/var/log/**/*.gz|*.N` older than 7 days), `apt_cache`, `leftovers`
-  (`*.before-restore-*` folders, `/usr/local/bin/cockpit*.prev`, `/root/cockpit-*.prev`, `/root/cockpit-deploy-*`,
-  `/root/*.new.tar.gz`, `/var/lib/cockpit/cockpit.db.pre-*` older than 14 days), `caches` (`/var/cache/nginx/*`, `/var/cache/lsws/*`),
-  `orphan_backups` (files in `/var/lib/cockpit/backups/<owner>/` not known to the panel), `old_item_backups` (per-item backups
+  (`*.before-restore-*` folders, `/usr/local/bin/{neximus,cockpit}*.prev`, `/root/{neximus,cockpit}-*.prev`, `/root/{neximus,cockpit}-deploy-*`,
+  `/root/*.new.tar.gz`, `/var/lib/neximus/cockpit.db.pre-*` older than 14 days), `caches` (`/var/cache/nginx/*`, `/var/cache/lsws/*`),
+  `orphan_backups` (files in `/var/lib/neximus/backups/<owner>/` not known to the panel), `old_item_backups` (per-item backups
   older than 90 days that no schedule keeps).
 - `POST /api/maintenance/cleanup` `{items: string[] /* item ids from the scan */}` → `{job_id}` (kind `maintenance.cleanup`);
   refuses API tokens when a volume or backup item is included; every item is re-validated (paths must match the allowed patterns,
@@ -1111,28 +1140,28 @@ All endpoints admin-only (`require_admin`); the ones marked † also refuse API 
 - `POST /api/maintenance/redis/schedule` † `{at?: number}` (default: next 01:00 WIB; must fall in 01:00–02:00 WIB) ·
   `DELETE /api/maintenance/redis/schedule` † · `POST /api/maintenance/redis/run` † (now, confirm `{confirm: 'redis'}`) → `{job_id}`
   (kind `maintenance.redis`) · `POST /api/maintenance/redis/rollback` † `{confirm: 'redis'}` → `{job_id}`.
-- CLI on the server (root): `cockpit redis-migration status|schedule [--at <unix>]|cancel` (same rules; used by the deploy step).
-- CLI on the server (root): `cockpit telegram set-token` (token from stdin only, checked with getMe, audited without the secret) and
-  `cockpit telegram status`. `GET /api/notifications/settings` → `telegram` now carries `bot_saved`, `recipients` (chat id + every
+- CLI on the server (root): `neximus redis-migration status|schedule [--at <unix>]|cancel` (same rules; used by the deploy step).
+- CLI on the server (root): `neximus telegram set-token` (token from stdin only, checked with getMe, audited without the secret) and
+  `neximus telegram status`. `GET /api/notifications/settings` → `telegram` now carries `bot_saved`, `recipients` (chat id + every
   admin chat linked by QR/key) and `bot_username`; `configured` = token saved and at least one recipient (a chat id is optional).
   `POST /api/notifications/test` sends to all those recipients.
 - Steps (agent op `RedisMigrate`, streamed): (1) read `/www/server/redis/redis.conf` (port, requirepass — never logged, dir,
   dbfilename, appendonly, maxmemory*, databases) and check the old server answers PING; (2) add the redis.io apt key
   (`/usr/share/keyrings/redis-archive-keyring.gpg`, fingerprint `54318FA4052D1E61A6B6F7BB5F4349D6BF53AA0C` verified), source
-  `/etc/apt/sources.list.d/redis.list`, pin `/etc/apt/preferences.d/cockpit-redis` (`6:7.4.*`, priority 1001), `apt-get update`,
+  `/etc/apt/sources.list.d/redis.list`, pin `/etc/apt/preferences.d/neximus-redis` (`6:7.4.*`, priority 1001), `apt-get update`,
   `--download-only` install of redis-server + redis-tools; (3) write `/etc/redis/cockpit.conf` (`include /etc/redis/redis.conf`, then
   bind 127.0.0.1 -::1, same port and password, dir /var/lib/redis, dbfilename dump.rdb, appendonly no, daemonize no, supervised
   systemd, copied maxmemory*/databases) and the unit drop-in `/etc/systemd/system/redis-server.service.d/cockpit.conf`
   (`ExecStart=/usr/bin/redis-server /etc/redis/cockpit.conf`); (4) downtime starts: record INFO keyspace, `SHUTDOWN SAVE` the old
   server, wait until its process is gone and the port is free, move `/etc/init.d/redis` to
-  `/var/lib/cockpit/redis-migration/redis.initd` and `update-rc.d -f redis remove`, daemon-reload; (5) install the downloaded
+  `/var/lib/neximus/redis-migration/redis.initd` and `update-rc.d -f redis remove`, daemon-reload; (5) install the downloaded
   packages offline with every service start denied (policy-rc.d), copy the RDB to `/var/lib/redis/dump.rdb` (redis:redis 0660),
   `systemctl enable --now redis-server`; (6) PING, compare keyspace (every db present, total keys ≥ 95 % of before: TTL keys may
   expire), re-enable AOF live with `CONFIG SET appendonly yes` + `CONFIG REWRITE`-free (written to cockpit.conf) when the old one
   used it; (7) wait 20 s, rspamd must be active with no Redis connection errors in its journal since the switch. Any failure after
   step 4 rolls back: stop + disable redis-server, restore the init script + rc links, start the old server, PING it.
   Telegram `redis_migration` (start, done with key counts, failure/rollback). State in setting `redis_migration` and
-  `/var/lib/cockpit/redis-migration/state.json`.
+  `/var/lib/neximus/redis-migration/state.json`.
 - Old folder: 7 days after a successful migration (redis-server and rspamd active, no rollback), `/www/server/redis` is archived
   to `/var/backups/redis-aapanel-<date>.tar.zst` (kept) and removed (`RedisRemoveOld`); Telegram `redis_migration`.
 - Scheduler: a scheduled migration starts at its time inside 01:00–01:50 WIB; while something else is busy (full backup, apt) it waits;
@@ -1201,7 +1230,7 @@ type Vuln = { id: string; pkg: string; installed: string; fixed: string|null; se
 - `GET /api/docker/update-runs?target=` → recent update/rollback runs `[{id, kind: 'container'|'stack', target, started_at, finished_at, job_id /* live log while the job is kept in memory */,
   status: 'running'|'ok'|'rolled_back'|'failed', old_image, new_image, rollback_tag, error, username}]`.
 - Volume backup before an update: agent op `DockerVolumeArchive {volumes, label}` writes
-  `/var/lib/cockpit/backups/image-updates/<label>/<volume>.tar.zst` (root-only, archived live; folders older than 14 days are
+  `/var/lib/neximus/backups/image-updates/<label>/<volume>.tar.zst` (root-only, archived live; folders older than 14 days are
   removed); the job log names the files.
 
 ### Private registries
@@ -1212,7 +1241,7 @@ Used for update checks, `POST /api/docker/images/pull` stays as it was (anonymou
 credentials (stacks: a temporary `DOCKER_CONFIG` for `compose pull`, deleted afterwards).
 
 ### Trivy
-- `GET /api/docker/trivy` → `{installed, version, path, cache_dir: '/var/lib/cockpit/trivy', db_updated_at: number|null}`.
+- `GET /api/docker/trivy` → `{installed, version, path, cache_dir: '/var/lib/neximus/trivy', db_updated_at: number|null}`.
 - `POST /api/docker/trivy/install` `{version?}` (admin, refuses API tokens) → `{job_id}`: agent op `TrivyInstall {version}` downloads
   `trivy_<v>_Linux-64bit.tar.gz` + `trivy_<v>_checksums.txt` from the official GitHub release (latest when omitted, resolved by
   the API), verifies the SHA-256, installs `/usr/local/bin/trivy` (root, 0755) and creates the cache dir owned by the panel user.
@@ -1251,7 +1280,7 @@ type Protection = {
 Safe preset (default for new and existing sites): `bots.block_bad = true`, `bots.block_empty_ua = true`,
 `path_limits = [{pattern: '/wp-login.php', rpm: 20, burst: 10}, {pattern: '/xmlrpc.php', rpm: 10, burst: 5}]`, everything else off.
 Blocked requests get 403; path limits answer 429; protected paths 401 (basic auth, one htpasswd file per path under
-`/etc/nginx/cockpit/htpasswd/<site>/`, SHA-512 crypt hashes, file mode 0640 root:<web group>).
+`/etc/nginx/neximus/htpasswd/<site>/`, SHA-512 crypt hashes, file mode 0640 root:<web group>).
 
 - `GET /api/websites/{id}/protection` · `PUT /api/websites/{id}/protection` `{protection}` (Manager+, `SITE_SETTINGS`) → `{protection, geo}`
 - `GET /api/proxies/{id}/protection` · `PUT /api/proxies/{id}/protection` (Manager+, `PROXY_EDIT`)
@@ -1264,7 +1293,7 @@ Blocked requests get 403; path limits answer 429; protected paths 401 (basic aut
 - `GET /api/security/geo` (admin) → `{available, updated_at, source_month, ranges_v4, ranges_v6, countries_in_use: string[],
   search_ranges: {updated_at, prefixes}|null, attribution: {text: 'IP Geolocation by DB-IP', url: 'https://db-ip.com'}}`
 - `POST /api/security/geo/update` (admin) → `{job_id}`: downloads DB-IP Lite country data (`dbip-country-lite-YYYY-MM.csv.gz`, current
-  month, falling back to the previous one) into `/var/lib/cockpit/geo/`, Google's and Bing's crawler IP ranges, regenerates the nginx
+  month, falling back to the previous one) into `/var/lib/neximus/geo/`, Google's and Bing's crawler IP ranges, regenerates the nginx
   geo files when sites use country rules, reloads nginx. Runs by itself when the data is missing or older than 30 days (checked every 6 h).
 
 nginx files: `http/07-protect.conf` (log format `cockpit_access`, shared bot/UA/country/self maps), `geo/country-v4.conf` (geo
@@ -1280,7 +1309,7 @@ Same pipeline as before (`TrafficCollect` → `traffic_minute`/`traffic_daily`/`
 - per minute/day: `bots`, `rt_count`, `rt_sum_ms`, `rt_p95_ms`; new top kinds `referrer` (host), `country`, `bot` (`<category>:<name>`,
   categories `search|ai|monitor|tool|unknown`), `method`, `ext`;
 - unique visitors per site/day: `sha256(daily salt ‖ ip)` (first 16 hex) stored only for today (`traffic_uniques`); at the end of the day the
-  count goes to `traffic_uniques_daily` and the hashes are deleted. The salt lives in the agent (`/var/lib/cockpit/traffic-salt`, 0600) and
+  count goes to `traffic_uniques_daily` and the hashes are deleted. The salt lives in the agent (`/var/lib/neximus/traffic-salt`, 0600) and
   is replaced every UTC day. Raw IP top lists keep the existing behaviour (top 50 per day).
 - retention: minutes 30 days, days 1 year; top lists: top 50 per kind for 90 days, top 10 per kind up to 1 year.
 
@@ -1555,7 +1584,7 @@ very long base64 blobs in PHP, PHP files inside upload folders) over PHP-like fi
 A finding is `definite` (ClamAV signature) or `heuristic` (panel rule).
 
 Quarantine = the agent moves the file (as root, through directory file descriptors opened with `O_NOFOLLOW`, so a swapped
-symlink cannot redirect it) to `/var/lib/cockpit/quarantine/<owner>/<site>/<id>` (0700 root) with `<id>.json` = original
+symlink cannot redirect it) to `/var/lib/neximus/quarantine/<owner>/<site>/<id>` (0700 root) with `<id>.json` = original
 relative path, uid, gid, mode, mtime, size, sha256. Restore puts it back with that metadata (refused when something exists at
 the original path). Allowlisted sha256 values are skipped by later scans.
 
@@ -1685,12 +1714,12 @@ Node apps get `NODE_ENV=production`, Python apps `PYTHONUNBUFFERED=1` unless set
   `last_build_at/ok`, then restarts the app. One build per site at a time.
 - `GET /api/apps/runtimes` (web hosting) → `{node: string[] /* installed majors */, node_available: string[], python: [{version, venv}], arch}`
 - `POST /api/apps/runtimes` (admin) `{runtime: 'node'|'python', version}` → `{job_id}`.
-- Logs: source `app:<website id>` in the Logs module (journal of `cockpit-app-<site>.service`), visible to the site's viewers;
+- Logs: source `app:<website id>` in the Logs module (journal of `neximus-app-<site>.service`), visible to the site's viewers;
   listed by `GET /api/logs/sources` under group `websites`.
 
 On the server:
-- Unit `/etc/systemd/system/cockpit-app-<site>.service`: `User/Group=cp-<tenant>`, `WorkingDirectory=<site>/<workdir>`,
-  `EnvironmentFile=-/etc/cockpit/apps/<site>.env` (0640 root:cp-<tenant>; the only plain copy of the env),
+- Unit `/etc/systemd/system/neximus-app-<site>.service`: `User/Group=cp-<tenant>`, `WorkingDirectory=<site>/<workdir>`,
+  `EnvironmentFile=-/etc/neximus/apps/<site>.env` (0640 root:cp-<tenant>; the only plain copy of the env),
   `ExecStart=/usr/bin/env -- <argv…>` (PATH resolves `node`, `npm`, `.venv/bin/uvicorn`, `./server`…) or `/bin/sh -c "…"`,
   `MemoryMax`, `CPUQuota`, `TasksMax`, `Restart`, and the sandbox: `NoNewPrivileges, ProtectSystem=strict, ProtectHome,
   TemporaryFileSystem=/var/www/users:ro + BindPaths/ReadWritePaths=<site folder>` (other tenants' folders are invisible),
@@ -1712,7 +1741,7 @@ On the server:
 - Runtimes: Node.js from `https://nodejs.org/dist/latest-v<major>.x/` — the Linux tarball listed in `SHASUMS256.txt`,
   sha256-verified (HTTPS + checksum; the SHASUMS GPG signature is not checked), unpacked to `/opt/cockpit/runtimes/node/<major>`.
   Python: the distro's `/usr/bin/python3.X` + apt `python3.X-venv` when missing.
-- Full backups already include `/etc/cockpit` (env files) and every `/etc/systemd/system/cockpit*.service` (app units);
+- Full backups already include `/etc/neximus` (env files) and every `/etc/systemd/system/neximus*.service` (app units);
   `restore-server.sh` restores the units, downloads the Node.js versions they use and starts them (Python virtualenvs come back
   with the site folders).
 
@@ -1738,7 +1767,7 @@ On the server:
 port range (20000–29999) itself:
 - Every 10 s the API calls `AppPorts {apps, enforce: true}` (every app keeps its port reserved, socket mode included). The agent
   looks at every TCP listener in the range (`ss -ltnpH`): a listener that is not the assigned app's own unit
-  (`cockpit-app-<site>.service` cgroup) is stopped when its owner is a tenant (`cp-*`) or any uid ≥ 1000 (SIGTERM, SIGKILL after
+  (`neximus-app-<site>.service` cgroup; the 0.1 name `cockpit-app-<site>.service` is recognised too) is stopped when its owner is a tenant (`cp-*`) or any uid ≥ 1000 (SIGTERM, SIGKILL after
   3 s if the same process — same start time — is still there); root and system accounts (uid < 1000) are never killed, only
   reported. Free ports of the range are watched too (pre-binding them is how a squatter waits for the next app). The answer is
   `{apps: [{name, port, owner, pid}], actions: [{port, pid, uid, user, unit, expected, verdict: 'kill'|'report', action:
@@ -1750,10 +1779,10 @@ port range (20000–29999) itself:
   unit; a squatter that slipped in is stopped and the app restarted once, otherwise the app is stopped and the call fails. The
   answer carries `squatters: [...]`.
 - `AppSettings.listen: 'port' | 'socket'` (default `port`; `AppInput.listen` to change it). Socket mode: the app gets
-  `SOCKET=/run/cockpit-apps/<site>/app.sock` instead of `PORT`/`HOST` (`SOCKET` is reserved), `ReadWritePaths` + `UMask=0007` for
+  `SOCKET=/run/neximus-apps/<site>/app.sock` instead of `PORT`/`HOST` (`SOCKET` is reserved), `ReadWritePaths` + `UMask=0007` for
   that folder, `ExecStartPre=-/bin/rm -f -- <socket>`; the folder is `2750 cp-<tenant>:<web group>` (setgid), recreated at boot
-  by `/etc/tmpfiles.d/cockpit-app-<site>.conf` (`systemd-tmpfiles --create` at apply); nginx proxies to
-  `http://unix:/run/cockpit-apps/<site>/app.sock:`. Only the tenant and the web group can reach the socket, so no other local
+  by `/etc/tmpfiles.d/neximus-app-<site>.conf` (`systemd-tmpfiles --create` at apply); nginx proxies to
+  `http://unix:/run/neximus-apps/<site>/app.sock:`. Only the tenant and the web group can reach the socket, so no other local
   process can stand in for the app. Use it with frameworks that can listen on a Unix socket (Node `server.listen(path)`,
   gunicorn/uvicorn `--uds`, Go `net.Listen("unix", …)`).
 
@@ -1769,3 +1798,17 @@ created), full backups enter tenant folders through descriptors, and every root 
 `/var/www/users` (site restore/move aside, staging restore, ownership transfer, container bind-mount ops, disk cleanup) works on
 `O_NOFOLLOW` descriptors; malware site scans run with the tenant's rights.
 
+
+## Panel migrations: `neximus import` (1Panel, cPanel, Plesk)
+
+`neximus import --file inventory.json --owner NAME [--dry-run]` (run by the `scripts/migrate-*.sh` scripts) now takes
+inventories from several panels:
+
+- `source.panel`: `aapanel` (default when absent), `1panel`, `cpanel` or `plesk`. Imported websites, proxies and
+  databases get that value in their `source` column; the panel shows it as a badge, and the scripts' `certs` step
+  re-issues Let's Encrypt only for hosts of its own source.
+- `mail.mailboxes` (`address`, `full_name`, `quota_mb`, `active`) and `mail.aliases` (`address`, `goto[]`, `active`):
+  created on THIS server's mail system through the agent (domain, mailbox, alias ops). A new mailbox gets a random
+  16-character password; existing mailboxes keep theirs. The report's `mail_passwords` map carries the new passwords;
+  the migration script moves them to a root-only file and strips them from the saved report. When the server has no
+  mail system, mail is skipped with a warning (`install.sh --with-mail`).

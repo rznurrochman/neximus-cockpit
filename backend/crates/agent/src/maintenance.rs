@@ -5,6 +5,10 @@ use crate::fsx;
 use crate::log::Log;
 use crate::sys::{self, R};
 use cockpit_proto::maintenance::{self as m, CleanupItem, OldRedisConf, RedisState};
+use cockpit_proto::paths;
+use cockpit_proto::platform::{AutoUpdates, Feature, PkgMgr, Platform, SelinuxMode};
+use crate::pkg;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -54,57 +58,11 @@ fn apt() -> crate::cmd::Run {
 
 // ------------------------------------------------------------------ F1 health probe
 
-/// Processes that hold (or are about to take) the dpkg lock.
-fn apt_busy() -> bool {
-    let Ok(rd) = std::fs::read_dir("/proc") else { return false };
-    rd.flatten().any(|e| {
-        if !e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-        let Ok(comm) = std::fs::read_to_string(e.path().join("comm")) else { return false };
-        let cmdline = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-        is_apt_process(comm.trim(), &cmdline)
-    })
+fn platform() -> &'static Platform {
+    sys::platform()
 }
 
-/// `comm` is cut to 15 bytes, so the always-running `unattended-upgrade-shutdown --wait-for-signal`
-/// helper (it only waits for a shutdown) shows up as `unattended-upgr` like the real upgrade run:
-/// the command line tells them apart.
-fn is_apt_process(comm: &str, cmdline: &[u8]) -> bool {
-    const NAMES: &[&str] = &["apt", "apt-get", "dpkg", "unattended-upgr", "aptitude"];
-    if !NAMES.contains(&comm) {
-        return false;
-    }
-    if comm == "unattended-upgr" {
-        return !cmdline.split(|b| *b == 0).any(|a| a.ends_with(b"unattended-upgrade-shutdown"));
-    }
-    true
-}
-
-#[cfg(test)]
-mod apt_busy_tests {
-    use super::is_apt_process;
-
-    #[test]
-    fn shutdown_helper_is_not_busy() {
-        assert!(!is_apt_process("unattended-upgr", b"/usr/bin/python3\0/usr/share/unattended-upgrades/unattended-upgrade-shutdown\0--wait-for-signal\0"));
-        assert!(is_apt_process("unattended-upgr", b"/usr/bin/python3\0/usr/bin/unattended-upgrade\0"));
-        assert!(is_apt_process("dpkg", b"/usr/bin/dpkg\0--configure\0-a\0"));
-        assert!(is_apt_process("unattended-upgr", b""));
-        assert!(!is_apt_process("bash", b"bash\0"));
-    }
-}
-
-fn reboot_packages() -> Vec<String> {
-    let mut seen = HashSet::new();
-    std::fs::read_to_string(m::REBOOT_REQUIRED_PKGS)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && seen.insert(l.clone()))
-        .collect()
-}
-
+/// Debian: unattended-upgrades as before the port.
 async fn unattended_state() -> Value {
     let installed = cmd("dpkg-query").args(["-W", "-f=${db:Status-Abbrev}", "unattended-upgrades"]).output().await.map(|o| o.ok() && o.stdout.starts_with("ii")).unwrap_or(false);
     let dump = cmd("apt-config").arg("dump").output().await.map(|o| o.stdout).unwrap_or_default();
@@ -114,30 +72,197 @@ async fn unattended_state() -> Value {
         "enabled": installed && periodic != "0" && !periodic.is_empty(),
         "dropin": Path::new(m::UNATTENDED_DROPIN).exists(),
         "blacklist": m::apt_config_list(&dump, "Unattended-Upgrade::Package-Blacklist"),
+        "mechanism": AutoUpdates::Unattended,
     })
 }
 
-pub async fn health_probe(blacklist: &[String]) -> R<Value> {
-    let upgradable = cmd("apt").args(["list", "--upgradable"]).timeout(120).output().await.map(|o| o.stdout).unwrap_or_default();
-    let pending = m::parse_upgradable(&upgradable, blacklist);
-    let ufw = match sys::which("ufw") {
-        Some(_) => cmd("ufw").arg("status").output().await.ok().map(|o| o.stdout.lines().next().unwrap_or("").contains("Status: active")),
-        None => None,
+async fn unit_enabled(unit: &str) -> bool {
+    cmd("systemctl").args(["is-enabled", "--quiet", unit]).output().await.map(|o| o.ok()).unwrap_or(false)
+}
+
+/// RHEL: dnf-automatic (installed, the panel's file, the timer).
+async fn automatic_state() -> Value {
+    let installed = pkg::installed("dnf-automatic").await.is_some();
+    let conf = m::parse_automatic(&std::fs::read_to_string(m::AUTOMATIC_CONF).unwrap_or_default());
+    let timer = unit_enabled(m::AUTOMATIC_TIMER).await;
+    let install_timer = unit_enabled(m::AUTOMATIC_INSTALL_TIMER).await;
+    json!({
+        "installed": installed,
+        "enabled": installed && ((timer && conf.apply_updates && conf.upgrade_type == "security") || install_timer),
+        "dropin": conf.managed,
+        "blacklist": conf.excludes,
+        "mechanism": AutoUpdates::DnfAutomatic,
+        "upgrade_type": conf.upgrade_type,
+    })
+}
+
+/// Tools the check of a notify-only platform needs (Arch: checkupdates from pacman-contrib, which needs fakeroot;
+/// arch-audit for the security advisories). Package names.
+fn checker_missing(p: &Platform) -> Vec<&'static str> {
+    if p.pkg() != PkgMgr::Pacman {
+        return vec![];
+    }
+    [("checkupdates", "pacman-contrib"), ("fakeroot", "fakeroot"), ("arch-audit", "arch-audit")].into_iter().filter(|(bin, _)| sys::which(bin).is_none()).map(|(_, pkg)| pkg).collect()
+}
+
+/// CentOS Stream and Arch: no automatic updates (owner decision), only the check and a notification.
+fn notify_state(p: &Platform) -> Value {
+    let missing = checker_missing(p);
+    json!({
+        "installed": missing.is_empty(),
+        "enabled": false,
+        "dropin": false,
+        "blacklist": Vec::<String>::new(),
+        "mechanism": AutoUpdates::NotifyOnly,
+        "missing": missing,
+    })
+}
+
+async fn auto_state(p: &Platform) -> Value {
+    match p.auto_updates() {
+        AutoUpdates::Unattended => unattended_state().await,
+        AutoUpdates::DnfAutomatic => automatic_state().await,
+        AutoUpdates::NotifyOnly => notify_state(p),
+    }
+}
+
+/// Arch's check needs the network (a temporary database sync, the security tracker): done in the background at
+/// most every 6 hours, the probe answers from the last result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ArchCheck {
+    at: i64,
+    /// name → (installed, new)
+    updates: BTreeMap<String, (String, String)>,
+    vulnerable: Vec<String>,
+    error: Option<String>,
+}
+
+const ARCH_CHECK_EVERY: i64 = 6 * 3600;
+static ARCH_CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn arch_check_path() -> PathBuf {
+    Path::new(paths::STATE_DIR).join("update-check.json")
+}
+
+fn arch_check_read() -> ArchCheck {
+    std::fs::read(arch_check_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+async fn arch_check_run() -> ArchCheck {
+    let mut c = ArchCheck { at: now(), ..Default::default() };
+    match cmd("checkupdates").timeout(600).output().await {
+        // 0: updates, 2: none
+        Ok(o) if o.code == 0 || o.code == 2 => c.updates = pkg::pacman::parse_checkupdates(&o.stdout).into_iter().collect(),
+        Ok(o) => c.error = Some(format!("checkupdates: {}", o.message())),
+        Err(e) => c.error = Some(e),
+    }
+    if sys::which("arch-audit").is_some() {
+        if let Ok(o) = cmd("arch-audit").args(["-u", "-f", "%n"]).timeout(300).output().await {
+            c.vulnerable = pkg::pacman::parse_arch_audit(&o.stdout);
+        }
+    }
+    let _ = fsx::write_atomic(&arch_check_path(), serde_json::to_vec(&c).unwrap_or_default().as_slice(), 0o600, Some((0, 0)));
+    c
+}
+
+/// The last Arch check; a stale one starts a new check in the background (`force`: wait for it).
+async fn arch_check(force: bool) -> ArchCheck {
+    let last = arch_check_read();
+    if force {
+        return arch_check_run().await;
+    }
+    if now() - last.at >= ARCH_CHECK_EVERY && !ARCH_CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tokio::spawn(async {
+            arch_check_run().await;
+            ARCH_CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    last
+}
+
+/// Pending updates with the security flag and the exclusion mark, plus when they were checked (None: now).
+async fn pending_updates(p: &Platform, blacklist: &[String]) -> (Vec<m::Upgradable>, Option<i64>) {
+    let mech = p.auto_updates();
+    match p.pkg() {
+        PkgMgr::Apt => {
+            let upgradable = cmd("apt").args(["list", "--upgradable"]).timeout(120).output().await.map(|o| o.stdout).unwrap_or_default();
+            (m::parse_upgradable(&upgradable, blacklist), None)
+        }
+        PkgMgr::Dnf => {
+            // the cache dnf-makecache.timer keeps fresh: no network in a probe
+            let upd = cmd("dnf").args(["-q", "-C", "check-update"]).timeout(300).output().await.map(|o| pkg::dnf::parse_check_update(&o.stdout)).unwrap_or_default();
+            let sec = cmd("dnf").args(["-q", "-C", "updateinfo", "list", "--security"]).timeout(300).output().await.map(|o| pkg::dnf::parse_updateinfo(&o.stdout)).unwrap_or_default();
+            let mut seen = HashSet::new();
+            let rows = upd
+                .into_iter()
+                .filter(|u| seen.insert(u.name.clone()))
+                .map(|u| m::Upgradable { security: sec.contains(&u.name), held: m::excluded(mech, blacklist, &u.name), package: u.name, version: u.version, suites: vec![u.repo] })
+                .collect();
+            (rows, None)
+        }
+        PkgMgr::Pacman => {
+            let c = arch_check(false).await;
+            let vulnerable: HashSet<&String> = c.vulnerable.iter().collect();
+            let rows = c
+                .updates
+                .iter()
+                .map(|(name, (_, new))| m::Upgradable { package: name.clone(), version: new.clone(), suites: vec![], security: vulnerable.contains(name), held: m::excluded(mech, blacklist, name) })
+                .collect();
+            (rows, (c.at > 0).then_some(c.at))
+        }
+    }
+}
+
+/// `ausearch --format raw` output → AVC / USER_AVC records.
+fn count_avc(raw: &str) -> u64 {
+    raw.lines().filter(|l| l.starts_with("type=AVC ") || l.starts_with("type=USER_AVC ")).count() as u64
+}
+
+/// RHEL: SELinux mode and today's denials (reported only; labels and booleans are selinux.rs's business).
+async fn selinux_state(p: &Platform) -> Value {
+    if !p.selinux_applicable() {
+        return Value::Null;
+    }
+    let mode = cockpit_proto::platform::HostFacts::parse_selinux(std::fs::read_to_string("/sys/fs/selinux/enforce").ok().as_deref());
+    let denials = match sys::which("ausearch") {
+        Some(_) if mode != SelinuxMode::Disabled => {
+            // exit 1 with "<no matches>": none today
+            cmd("ausearch").args(["-m", "AVC,USER_AVC", "-ts", "today", "--format", "raw"]).timeout(60).output().await.ok().map(|o| count_avc(&o.stdout))
+        }
+        _ => None,
     };
+    // the panel's own rules: file contexts, ports, booleans, module, mislabeled paths (selinux.rs)
+    let setup = crate::selinux::status(crate::config::load().panel_port).await;
+    json!({ "mode": mode, "denials_today": denials, "problems": setup["problems"].clone() })
+}
+
+pub async fn health_probe(blacklist: &[String]) -> R<Value> {
+    let p = platform();
+    let (pending, checked_at) = pending_updates(p, blacklist).await;
+    // ufw or firewalld (firewall module); None = not installed
+    let firewall = crate::firewall::active().await;
     let uptime = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok())).unwrap_or(0.0);
+    let (reboot_required, reboot_packages) = pkg::reboot_required().await;
+    let redis = p.supports(Feature::RedisMigration);
     Ok(json!({
-        "reboot_required": Path::new(m::REBOOT_REQUIRED).exists(),
-        "reboot_packages": reboot_packages(),
+        "reboot_required": reboot_required,
+        "reboot_packages": reboot_packages,
         "boot_id": std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim(),
         "uptime_s": uptime as i64,
         "pending": pending,
-        "unattended": unattended_state().await,
-        "apt_busy": apt_busy(),
+        "unattended": auto_state(p).await,
+        "apt_busy": pkg::busy(),
         "password_file": Path::new(m::ADMIN_PASSWORD_FILE).exists(),
-        "ufw_active": ufw,
+        "ufw_active": firewall,
         "fail2ban_installed": sys::which("fail2ban-client").is_some(),
-        "redis_old_running": redis_old_pid().is_some(),
-        "redis_old_present": Path::new(m::REDIS_OLD_DIR).exists(),
+        "redis_old_running": redis && redis_old_pid().is_some(),
+        "redis_old_present": redis && Path::new(m::REDIS_OLD_DIR).exists(),
+        // RHEL / Arch port
+        "pkg": p.pkg(),
+        "auto_updates": p.auto_updates(),
+        "firewall": p.firewall(),
+        "selinux": selinux_state(p).await,
+        "updates_checked_at": checked_at,
     }))
 }
 
@@ -147,8 +272,49 @@ fn same_list(want: &[String], got: &[String]) -> bool {
     want.len() == got.len() && want.iter().zip(got).all(|(a, b)| a == b || norm(a) == norm(b))
 }
 
+/// The mechanism must exist before it is switched on: installing it is part of switching it on (a drop-in for a
+/// tool that is not there would report success and do nothing).
+async fn ensure_installed(pkgs: &[&str]) -> R<()> {
+    let have = pkg::installed_versions(pkgs).await;
+    let missing: Vec<&str> = pkgs.iter().copied().filter(|p| !have.contains_key(*p)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    {
+        let _g = pkg::LOCK.lock().await;
+        let _hold = pkg::hold_services(true);
+        let log = Log::none();
+        // stale or empty package lists (a fresh server): refresh once and try again
+        if pkg::install_locked(&missing, &log).await.is_err() {
+            pkg::refresh_locked(&log).await.map_err(|e| format!("Refreshing the package lists failed: {e}"))?;
+            pkg::install_locked(&missing, &log).await.map_err(|e| format!("Installing {} failed: {e}", missing.join(", ")))?;
+        }
+    }
+    let have = pkg::installed_versions(&missing).await;
+    match missing.iter().find(|p| !have.contains_key(**p)) {
+        Some(p) => Err(format!("{p} is still not installed.")),
+        None => Ok(()),
+    }
+}
+
 pub async fn unattended_config(enabled: bool, blacklist: &[String]) -> R<Value> {
-    m::blacklist(blacklist)?;
+    let p = platform();
+    m::blacklist_for(p.auto_updates(), blacklist)?;
+    match p.auto_updates() {
+        AutoUpdates::Unattended => {}
+        AutoUpdates::DnfAutomatic => return automatic_config(enabled, blacklist).await,
+        AutoUpdates::NotifyOnly => {
+            // nothing is installed automatically here: "on" means "make sure the check can run"
+            let missing = checker_missing(p);
+            if enabled && !missing.is_empty() {
+                ensure_installed(&missing).await?;
+            }
+            return Ok(notify_state(p));
+        }
+    }
+    if enabled {
+        ensure_installed(&["unattended-upgrades"]).await?;
+    }
     let path = Path::new(m::UNATTENDED_DROPIN);
     let old = fsx::read_opt(path);
     fsx::write_atomic(path, m::render_unattended(enabled, blacklist).as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
@@ -177,16 +343,92 @@ pub async fn unattended_config(enabled: bool, blacklist: &[String]) -> R<Value> 
         restore();
         return Err("Another apt configuration file overrides these settings; nothing was changed.".into());
     }
-    Ok(unattended_state().await)
+    let state = unattended_state().await;
+    if enabled && state["enabled"] != true {
+        return Err("unattended-upgrades does not report the automatic updates as active; check /etc/apt/apt.conf.d.".into());
+    }
+    Ok(state)
+}
+
+/// RHEL: /etc/dnf/automatic.conf (security updates, the exclusions in [base], no reboot by dnf-automatic) and
+/// dnf-automatic.timer.
+async fn automatic_config(enabled: bool, excludes: &[String]) -> R<Value> {
+    if enabled {
+        ensure_installed(&["dnf-automatic"]).await?;
+    }
+    let path = Path::new(m::AUTOMATIC_CONF);
+    let old = fsx::read_opt(path);
+    if old.is_none() && !enabled {
+        // not installed and switched off: nothing to write
+        return Ok(automatic_state().await);
+    }
+    let orig = String::from_utf8_lossy(old.as_deref().unwrap_or_default()).into_owned();
+    let keep = path.with_extension("conf.neximus-orig");
+    if old.is_some() && !keep.exists() && !m::parse_automatic(&orig).managed {
+        let _ = std::fs::copy(path, &keep);
+    }
+    let text = m::render_automatic(&orig, enabled, excludes);
+    let check = m::parse_automatic(&text);
+    if check.apply_updates != enabled || check.excludes != excludes || check.upgrade_type != "security" {
+        return Err("The dnf-automatic configuration could not be written as asked; nothing was changed.".into());
+    }
+    fsx::write_atomic(path, text.as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
+    let r = if enabled {
+        cmd("systemctl").args(["enable", "--now", m::AUTOMATIC_TIMER]).timeout(60).ok().await.map(|_| ())
+    } else {
+        let _ = cmd("systemctl").args(["disable", "--now", m::AUTOMATIC_TIMER, m::AUTOMATIC_INSTALL_TIMER]).timeout(60).output().await;
+        Ok(())
+    };
+    if let Err(e) = r {
+        if let Some(b) = &old {
+            let _ = fsx::write_atomic(path, b, 0o644, Some((0, 0)));
+        }
+        return Err(format!("{} could not be enabled (settings restored): {e}", m::AUTOMATIC_TIMER));
+    }
+    let state = automatic_state().await;
+    if enabled && state["enabled"] != true {
+        return Err(format!("dnf-automatic does not report the automatic updates as active (is {} enabled?).", m::AUTOMATIC_TIMER));
+    }
+    Ok(state)
+}
+
+/// `dnf upgrade --security` with one `--exclude=` per glob (pure, tested).
+pub fn dnf_security_argv(p: &Platform, excludes: &[String]) -> Vec<String> {
+    let c = p.pkg_commands();
+    let mut a: Vec<String> = c.base.iter().map(|s| s.to_string()).collect();
+    a.extend(["upgrade".to_string(), "--security".to_string()]);
+    a.extend(excludes.iter().map(|g| format!("--exclude={g}")));
+    a
 }
 
 pub async fn security_updates(log: &Log) -> R<Value> {
+    let p = platform();
+    match p.auto_updates() {
+        AutoUpdates::Unattended => {}
+        AutoUpdates::NotifyOnly if p.is_arch() => {
+            return Err("Arch Linux: updates are checked and notified only (a partial upgrade is not supported); upgrade the whole system from Services → Packages when convenient.".into())
+        }
+        AutoUpdates::NotifyOnly => return Err("CentOS Stream publishes no security errata: updates are checked and notified only; upgrade from Services → Packages.".into()),
+        AutoUpdates::DnfAutomatic => {
+            let conf = m::parse_automatic(&std::fs::read_to_string(m::AUTOMATIC_CONF).unwrap_or_default());
+            let excludes = if conf.managed { conf.excludes } else { m::default_blacklist(p) };
+            let _lock = pkg::LOCK.lock().await;
+            let _hold = pkg::hold_services(true);
+            log.line(format!("Installing security updates (dnf upgrade --security, excluded: {})", if excludes.is_empty() { "-".into() } else { excludes.join(" ") }));
+            pkg::command(p, &dnf_security_argv(p, &excludes)).stream_ok(log).await?;
+            let (required, pkgs) = pkg::reboot_required().await;
+            if required {
+                log.line("A reboot is required to finish (packages: kernel/glibc/openssl...).");
+            }
+            return Ok(json!({ "reboot_required": required, "reboot_packages": pkgs }));
+        }
+    }
     if sys::which("unattended-upgrade").is_none() {
         return Err("unattended-upgrades is not installed.".into());
     }
-    let _apt = crate::services::APT.lock().await;
+    let _apt = pkg::LOCK.lock().await;
     // mail, Redis and Docker keep running; the blacklist keeps their packages out anyway
-    let _hold = crate::services::HoldServices::on(true);
+    let _hold = pkg::hold_services(true);
     log.line("Installing security updates (unattended-upgrade, blacklisted packages excluded)");
     let code = cmd("unattended-upgrade")
         .arg("-v")
@@ -199,27 +441,41 @@ pub async fn security_updates(log: &Log) -> R<Value> {
     if code != 0 {
         return Err(format!("unattended-upgrade failed (exit {code})."));
     }
-    let required = Path::new(m::REBOOT_REQUIRED).exists();
+    let (required, pkgs) = pkg::reboot_required().await;
     if required {
         log.line("A reboot is required to finish (packages: kernel/libc/libssl...).");
     }
-    Ok(json!({ "reboot_required": required, "reboot_packages": reboot_packages() }))
+    Ok(json!({ "reboot_required": required, "reboot_packages": pkgs }))
+}
+
+/// Transient units of a scheduled reboot: "neximus-reboot" (and "cockpit-reboot", scheduled before the upgrade).
+fn reboot_units() -> [String; 2] {
+    [paths::os_name("reboot"), paths::legacy_os_name("reboot")]
 }
 
 pub async fn reboot_schedule(delay_secs: u32) -> R<Value> {
-    let _ = cmd("systemctl").args(["stop", "cockpit-reboot.timer"]).output().await;
-    let _ = cmd("systemctl").args(["reset-failed", "cockpit-reboot.timer", "cockpit-reboot.service"]).output().await;
+    for u in reboot_units() {
+        let _ = cmd("systemctl").args(["stop", &format!("{u}.timer")]).output().await;
+        let _ = cmd("systemctl").args(["reset-failed", &format!("{u}.timer"), &format!("{u}.service")]).output().await;
+    }
+    let unit = paths::os_name("reboot");
     cmd("systemd-run")
-        .args(["--unit=cockpit-reboot", "--description=Neximus Cockpit scheduled reboot", &format!("--on-active={delay_secs}s"), "--timer-property=AccuracySec=1s", "/bin/systemctl", "reboot"])
+        .args([&format!("--unit={unit}"), "--description=Neximus Cockpit scheduled reboot", &format!("--on-active={delay_secs}s"), "--timer-property=AccuracySec=1s", "/bin/systemctl", "reboot"])
         .ok()
         .await?;
     Ok(json!({ "scheduled_in": delay_secs }))
 }
 
 pub async fn reboot_cancel() -> R<Value> {
-    let o = cmd("systemctl").args(["stop", "cockpit-reboot.timer"]).output().await?;
-    let _ = cmd("systemctl").args(["reset-failed", "cockpit-reboot.timer", "cockpit-reboot.service"]).output().await;
-    Ok(json!({ "cancelled": o.ok() }))
+    let mut cancelled = false;
+    for u in reboot_units() {
+        let timer = format!("{u}.timer");
+        let was = is_active(&timer).await;
+        let o = cmd("systemctl").args(["stop", &timer]).output().await?;
+        cancelled |= was && o.ok();
+        let _ = cmd("systemctl").args(["reset-failed", &timer, &format!("{u}.service")]).output().await;
+    }
+    Ok(json!({ "cancelled": cancelled }))
 }
 
 // ------------------------------------------------------------------ F14-A cleanup
@@ -266,6 +522,7 @@ fn glob_children(dir: &str, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 
 /// Rotated logs under /var/log older than `days` (regular files only).
 fn rotated_logs(days: u32) -> Vec<(PathBuf, u64)> {
+    let family = platform().family;
     let cutoff = now() - days as i64 * 86400;
     let mut out = Vec::new();
     let mut stack = vec![PathBuf::from("/var/log")];
@@ -275,7 +532,7 @@ fn rotated_logs(days: u32) -> Vec<(PathBuf, u64)> {
             let Ok(md) = e.path().symlink_metadata() else { continue };
             if md.is_dir() {
                 stack.push(e.path());
-            } else if md.is_file() && m::is_rotated_log(&e.file_name().to_string_lossy()) && md.mtime() < cutoff {
+            } else if md.is_file() && m::is_rotated_log_on(family, &e.file_name().to_string_lossy()) && md.mtime() < cutoff {
                 out.push((e.path(), md.len()));
             }
         }
@@ -291,13 +548,13 @@ fn candidate_paths(known: &HashSet<String>, owners: &[String]) -> Vec<(&'static 
             out.push(("leftovers", p));
         }
     }
-    for p in glob_children("/usr/local/bin", |n| n.starts_with("cockpit") && n.ends_with(".prev")) {
+    for p in glob_children("/usr/local/bin", m::is_bin_leftover) {
         out.push(("leftovers", p));
     }
-    for p in glob_children("/root", |n| (n.starts_with("cockpit-") && (n.ends_with(".prev") || n.starts_with("cockpit-deploy-"))) || (n.starts_with("cockpit") && n.ends_with(".new.tar.gz"))) {
+    for p in glob_children("/root", m::is_deploy_leftover) {
         out.push(("leftovers", p));
     }
-    for p in glob_children("/var/lib/cockpit", |n| n.starts_with("cockpit.db.pre-")) {
+    for p in glob_children("/var/lib/neximus", |n| n.starts_with("cockpit.db.pre-")) {
         if mtime(&p) < old {
             out.push(("leftovers", p));
         }
@@ -324,10 +581,6 @@ fn candidate_paths(known: &HashSet<String>, owners: &[String]) -> Vec<(&'static 
 async fn journal_bytes() -> u64 {
     let o = cmd("journalctl").arg("--disk-usage").output().await.map(|o| o.stdout).unwrap_or_default();
     m::parse_journal_usage(&o).unwrap_or(0)
-}
-
-fn apt_cache_bytes() -> u64 {
-    glob_children("/var/cache/apt/archives", |n| n.ends_with(".deb")).iter().map(|p| size_of(p)).sum::<u64>() + size_of(Path::new("/var/cache/apt/archives/partial"))
 }
 
 pub async fn cleanup_scan(known: &[String], owners: &[String]) -> R<Value> {
@@ -368,7 +621,8 @@ pub async fn cleanup_scan(known: &[String], owners: &[String]) -> R<Value> {
     Ok(json!({
         "journal_bytes": journal,
         "rotated": { "bytes": rotated.iter().map(|r| r.1).sum::<u64>(), "count": rotated.len() },
-        "apt_bytes": apt_cache_bytes(),
+        "apt_bytes": pkg::cache_bytes().await,
+        "pkg_cache": { "pkg": platform().pkg(), "path": platform().pkg_commands().cache_dir, "command": pkg::clean_command(platform()) },
         "paths": paths,
         "largest": big.into_iter().map(|(b, t, p)| json!({ "path": p, "bytes": b, "mtime": t })).collect::<Vec<_>>(),
         "tenants": tenants,
@@ -447,10 +701,13 @@ pub async fn cleanup_run(items: &[CleanupItem], log: &Log) -> R<Value> {
                 Ok(n)
             }
             CleanupItem::AptCache => {
-                let before = apt_cache_bytes();
-                let _apt = crate::services::APT.lock().await;
-                log.line("apt-get clean");
-                cmd("apt-get").arg("clean").timeout(300).ok().await.map(|_| before.saturating_sub(apt_cache_bytes()))
+                let before = pkg::cache_bytes().await;
+                let _apt = pkg::LOCK.lock().await;
+                log.line(pkg::clean_command(platform()));
+                match pkg::clean_cache_locked().await {
+                    Ok(()) => Ok(before.saturating_sub(pkg::cache_bytes().await)),
+                    Err(e) => Err(e),
+                }
             }
             CleanupItem::Path { path } => {
                 log.line(format!("rm -rf {path}"));
@@ -541,7 +798,19 @@ async fn pkg_version(pkg: &str) -> Option<String> {
     (o.ok() && s.starts_with("ii")).then(|| v.to_string())
 }
 
+/// The aaPanel Redis move uses packages.redis.io's apt repository: Debian/Ubuntu only.
+fn redis_supported() -> R<()> {
+    if platform().supports(Feature::RedisMigration) {
+        Ok(())
+    } else {
+        Err("The Redis migration is for Debian/Ubuntu servers migrated from aaPanel only.".into())
+    }
+}
+
 pub async fn redis_status() -> R<Value> {
+    if redis_supported().is_err() {
+        return Ok(json!({ "supported": false, "old": { "present": false, "running": false, "path": m::REDIS_OLD_DIR }, "new": { "installed": null, "running": false }, "state": RedisState::default() }));
+    }
     let conf = old_conf().ok();
     let old_version = if old_bin("redis-server").exists() {
         cmd(&old_bin("redis-server").to_string_lossy()).arg("--version").output().await.ok().and_then(|o| o.stdout.split_whitespace().find_map(|w| w.strip_prefix("v=")).map(str::to_string))
@@ -582,7 +851,7 @@ async fn prepare_packages(log: &Log) -> R<String> {
     let _ = std::fs::set_permissions(m::REDIS_KEYRING, std::fs::Permissions::from_mode(0o644));
     fsx::write_atomic(Path::new(m::REDIS_SOURCE), m::redis_source(&codename).as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
     fsx::write_atomic(Path::new(m::REDIS_PIN), m::redis_pin().as_bytes(), 0o644, Some((0, 0))).map_err(|e| e.to_string())?;
-    let _apt = crate::services::APT.lock().await;
+    let _apt = pkg::LOCK.lock().await;
     log.line("apt-get update (packages.redis.io only)");
     apt()
         .args(["-o", &format!("Dir::Etc::sourcelist={}", m::REDIS_SOURCE), "-o", "Dir::Etc::sourceparts=-", "-o", "APT::Get::List-Cleanup=0", "update"])
@@ -616,7 +885,7 @@ async fn switch(old: &OldRedisConf, version: &str, started: i64, log: &Log) -> R
         log.line("aaPanel's /etc/init.d/redis moved aside (kept for a rollback)");
     }
     {
-        let _apt = crate::services::APT.lock().await;
+        let _apt = pkg::LOCK.lock().await;
         let _deny = DenyStarts::on()?;
         log.line(format!("Installing redis-server {version} (downloaded; no service starts yet)"));
         apt().args(["install", "--no-download", &format!("redis-server={version}"), &format!("redis-tools={version}")]).stream_ok(log).await?;
@@ -684,6 +953,7 @@ async fn switch(old: &OldRedisConf, version: &str, started: i64, log: &Log) -> R
 }
 
 pub async fn redis_migrate(log: &Log) -> R<Value> {
+    redis_supported()?;
     let _g = REDIS.lock().await;
     let st = read_state();
     if st.state == "done" && is_active("redis-server").await {
@@ -818,6 +1088,7 @@ async fn rollback_inner(old: &OldRedisConf, keep_new_data: bool, log: &Log) -> R
 }
 
 pub async fn redis_rollback(log: &Log) -> R<Value> {
+    redis_supported()?;
     let _g = REDIS.lock().await;
     let old = old_conf()?;
     rollback_inner(&old, true, log).await?;
@@ -827,6 +1098,7 @@ pub async fn redis_rollback(log: &Log) -> R<Value> {
 }
 
 pub async fn redis_remove_old(log: &Log) -> R<Value> {
+    redis_supported()?;
     let _g = REDIS.lock().await;
     let st = read_state();
     if st.state != "done" {
@@ -862,6 +1134,70 @@ mod tests {
         assert!(same_list(&a, &["^containerd.io$".to_string()]));
         assert!(same_list(&a, &a));
         assert!(!same_list(&a, &[]));
+    }
+
+    fn rocky9() -> Platform {
+        cockpit_proto::platform::detect("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n").unwrap()
+    }
+
+    #[test]
+    fn dnf_security_command() {
+        let ex: Vec<String> = ["docker-ce*", "nginx*"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            dnf_security_argv(&rocky9(), &ex),
+            vec!["dnf", "-y", "--setopt=timeout=30", "--setopt=retries=3", "upgrade", "--security", "--exclude=docker-ce*", "--exclude=nginx*"]
+        );
+    }
+
+    #[test]
+    fn avc_count() {
+        let raw = "type=AVC msg=audit(1765100000.123:456): avc:  denied  { read } for  pid=1 comm=\"nginx\"\ntype=SYSCALL msg=audit(1765100000.123:456): arch=c000003e\ntype=USER_AVC msg=audit(1765100001.1:457): pid=1\n";
+        assert_eq!(count_avc(raw), 2);
+        assert_eq!(count_avc(""), 0);
+    }
+
+    /// The panel's policy on the automatic.conf files the distributions ship (rockylinux 8/9, almalinux 10).
+    #[test]
+    fn automatic_conf_on_real_files() {
+        let ex: Vec<String> = cockpit_proto::platform::DNF_CRITICAL_EXCLUDES.iter().map(|s| s.to_string()).collect();
+        for (name, text) in [
+            ("rocky8", include_str!("pkg/fixtures/rocky8-automatic.conf")),
+            ("rocky9", include_str!("pkg/fixtures/rocky9-automatic.conf")),
+            ("alma10", include_str!("pkg/fixtures/alma10-automatic.conf")),
+        ] {
+            let shipped = m::parse_automatic(text);
+            assert!(!shipped.apply_updates && !shipped.managed, "{name}");
+            let out = m::render_automatic(text, true, &ex);
+            let c = m::parse_automatic(&out);
+            assert!(c.apply_updates && c.download_updates && c.managed && c.upgrade_type == "security", "{name}");
+            assert_eq!(c.excludes, ex, "{name}");
+            // emitters and e-mail settings are kept
+            assert!(out.contains("emit_via = stdio") && out.contains("email_to = root"), "{name}");
+            assert_eq!(out.matches("upgrade_type =").count(), 1, "{name}");
+            assert_eq!(out.contains("reboot = never"), name != "rocky8", "{name}");
+        }
+    }
+
+    /// dnf-automatic on rockylinux:9 reads the panel's file and honours `[base] exclude` (nothing is installed:
+    /// apply_updates = no, download_updates = no). Needs the local image nxtest-port-img-rocky-9.
+    /// `cargo test -p cockpit-agent automatic_conf_live -- --ignored`
+    #[test]
+    #[ignore]
+    fn automatic_conf_live() {
+        let ex: Vec<String> = ["expat*", "vim-*"].iter().map(|s| s.to_string()).collect();
+        let text = m::render_automatic(include_str!("pkg/fixtures/rocky9-automatic.conf"), false, &ex);
+        let dir = std::env::temp_dir().join(format!("nxtest-automatic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("automatic.conf"), &text).unwrap();
+        let script = "dnf -y -q install dnf-automatic >/dev/null 2>&1; cp /t/automatic.conf /etc/dnf/automatic.conf; dnf-automatic 2>&1; echo rc=$?; echo @@SECURITY@@; dnf -q -C updateinfo list --security";
+        let o = docker(&["run", "--rm", "--name", "nxtest-port-wp3-automatic", "-v", &format!("{}:/t:ro", dir.display()), "--entrypoint", "/bin/bash", "nxtest-port-img-rocky-9", "-c", script]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        let (auto, sec) = out.split_once("@@SECURITY@@").unwrap();
+        assert!(auto.contains("rc=0"), "{out}");
+        // the advisories exist, but dnf-automatic's list leaves the excluded packages out
+        assert!(sec.contains("expat") && sec.contains("vim-minimal"), "{out}");
+        assert!(!auto.contains("expat") && !auto.contains("vim-minimal"), "{out}");
     }
 
     #[test]

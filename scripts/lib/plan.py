@@ -31,7 +31,10 @@ def table(rows, head):
 
 
 src = inv.get("source", {})
-print("Source: %s, aaPanel %s, %s" % (src.get("hostname"), src.get("aapanel_version"), (src.get("os") or {}).get("name")))
+PANEL = src.get("panel") or "aapanel"
+PANEL_NAME = {"aapanel": "aaPanel", "1panel": "1Panel", "cpanel": "cPanel", "plesk": "Plesk"}.get(PANEL, PANEL)
+SCRIPT = "migrate-%s.sh" % PANEL
+print("Source: %s, %s %s, %s" % (src.get("hostname"), {"1panel": "1Panel", "cpanel": "cPanel", "plesk": "Plesk"}.get(src.get("panel") or "", "aaPanel"), src.get("panel_version") or src.get("aapanel_version") or "", (src.get("os") or {}).get("name")))
 print("Everything is imported for the panel user: %s (Linux user cp-%s, files in /var/www/users/%s/)\n" % (owner, owner, owner))
 
 certs = {c["name"]: c for c in inv.get("certs", [])}
@@ -64,23 +67,27 @@ if warn_rows:
         print("  - %s: %s" % (n, w))
     print()
 
-print("== Certificates (%d): imported as-is, then re-issued with Let's Encrypt by `migrate-aapanel.sh certs`" % len(certs))
+print("== Certificates (%d): imported as-is, then re-issued with Let's Encrypt by `%s certs`" % (len(certs), SCRIPT))
 table([[c["name"], ",".join(c.get("domains") or [])[:70], "EXPIRED" if c.get("expired") else "%sd" % c.get("expires_in_days")]
        for c in sorted(certs.values(), key=lambda c: c.get("not_after") or 0)], ["name", "covers", "left"])
 
 dbs = inv.get("databases", [])
-print("== Databases (%d): dumped from aaPanel MariaDB, restored into the distro MariaDB at cutover" % len(dbs))
+print("== Databases (%d): dumped from %s, restored into this server's MariaDB with their users" % (len(dbs), PANEL_NAME))
 table([[d["name"], d["engine"], d.get("username"), d.get("size_mb"), d.get("note")] for d in dbs], ["name", "engine", "user", "MB", "note"])
 
 ftp = inv.get("ftp", [])
-print("== FTP accounts (%d): passwords kept (Pure-FTPd hashes)" % len(ftp))
+print("== FTP accounts (%d): %s" % (len(ftp), "passwords kept (Pure-FTPd hashes)" if PANEL == "aapanel" else "passwords kept where the old panel stored them readable or as a crypt hash"))
 if ftp:
     table([[f["login"], f.get("path"), "on" if f.get("enabled") else "off"] for f in ftp], ["login", "path", "state"])
 
 print("== Cron jobs")
 for c in inv.get("cron", []):
-    print("  - %s [%s] %s" % (c["name"], c.get("schedule"), "skipped (aaPanel's own job)" if c.get("aapanel_internal") else "imported"))
+    print("  - %s [%s] %s" % (c["name"], c.get("schedule"), "skipped (%s's own job)" % PANEL_NAME if c.get("aapanel_internal") else "imported"))
 print()
+
+if PANEL != "aapanel":
+    # the rest describes aaPanel's in-place cutover; the other scripts print their own sections after this
+    sys.exit(0)
 
 stacks = inv.get("stacks", [])
 print("== Docker compose projects (%d): adopted in place, containers are NOT restarted" % len(stacks))

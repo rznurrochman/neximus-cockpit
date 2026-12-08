@@ -4,7 +4,11 @@
 //! 2. the work runs on a blocking thread whose fsuid/fsgid and supplementary groups are the tenant's
 //!    (per-thread syscalls), so the kernel refuses anything the tenant could not do itself — this also defeats
 //!    races between the check and the use.
+//! SELinux (RHEL): renamed, copied and unpacked files keep the label of where they came from, and a folder created
+//! with its parents takes its parent's label: those are relabeled afterwards (`relabel_in`, docs/SELINUX.md). New
+//! files written in place (uploads, editor) take their folder's label, which is already the right one.
 use crate::cmd::cmd;
+use crate::fsx::selinux;
 use crate::log::Log;
 use crate::sys::{self, UserInfo, R};
 use cockpit_proto::{validate, ArchiveFormat, OpenMode};
@@ -145,6 +149,18 @@ impl Scope {
         p.strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
+    /// `restorecon -RF` of a path in this scope once the work is done (root, after the tenant-identity thread): only
+    /// when it still resolves to itself inside the root (selinux::relabel refuses symlinked paths as well).
+    async fn relabel_in(&self, p: &Path) {
+        if !selinux::active() {
+            return;
+        }
+        let Ok(root) = std::fs::canonicalize(&self.root) else { return };
+        if p.starts_with(&root) {
+            selinux::relabel(p).await;
+        }
+    }
+
     /// A program run as the scope's user (root when the scope is the whole server).
     fn run(&self, prog: &str) -> crate::cmd::Run {
         let r = cmd(prog).timeout(3600);
@@ -153,6 +169,20 @@ impl Scope {
             None => r,
         }
     }
+}
+
+/// The outermost folder of `p` that does not exist yet.
+fn first_missing(p: &Path) -> Option<PathBuf> {
+    let mut top = None;
+    let mut cur = Some(p);
+    while let Some(x) = cur {
+        if std::fs::symlink_metadata(x).is_ok() {
+            break;
+        }
+        top = Some(x.to_path_buf());
+        cur = x.parent();
+    }
+    top
 }
 
 fn io(p: &Path, e: std::io::Error) -> String {
@@ -236,13 +266,19 @@ pub async fn stat(owner: &str, path: &str) -> R<Value> {
 
 pub async fn mkdir(owner: &str, path: &str) -> R<Value> {
     let rel = path.to_string();
-    scope(owner)?
+    let sc = scope(owner)?;
+    let (v, created) = sc
         .blocking(move |s| {
             let p = s.resolve(&rel)?;
+            let created = first_missing(&p);
             std::fs::DirBuilder::new().recursive(true).create(&p).map_err(|e| io(&p, e))?;
-            Ok(json!({ "path": s.display(&p) }))
+            Ok((json!({ "path": s.display(&p) }), created))
         })
-        .await
+        .await?;
+    if let Some(top) = created {
+        sc.relabel_in(&top).await;
+    }
+    Ok(v)
 }
 
 pub async fn delete(owner: &str, paths: Vec<String>) -> R<Value> {
@@ -270,7 +306,8 @@ pub async fn delete(owner: &str, paths: Vec<String>) -> R<Value> {
 
 pub async fn rename(owner: &str, from: &str, to: &str) -> R<Value> {
     let (f, t) = (from.to_string(), to.to_string());
-    scope(owner)?
+    let sc = scope(owner)?;
+    let (v, b) = sc
         .blocking(move |s| {
             if validate::clean_rel(&f).is_empty() {
                 return Err("The root folder cannot be renamed.".into());
@@ -281,9 +318,12 @@ pub async fn rename(owner: &str, from: &str, to: &str) -> R<Value> {
                 return Err(format!("{t}: already exists."));
             }
             std::fs::rename(&a, &b).map_err(|e| io(&a, e))?;
-            Ok(json!({ "path": s.display(&b) }))
+            Ok((json!({ "path": s.display(&b) }), b))
         })
-        .await
+        .await?;
+    // a rename keeps the source's label (logs/ → sites/, tmp/ → sites/...)
+    sc.relabel_in(&b).await;
+    Ok(v)
 }
 
 pub async fn copy(owner: &str, from: &str, to: &str) -> R<Value> {
@@ -308,6 +348,8 @@ pub async fn copy(owner: &str, from: &str, to: &str) -> R<Value> {
         r = r.arg("--no-preserve=ownership");
     }
     r.arg("--").arg(&a).arg(&b).ok().await?;
+    // cp -a keeps the source's label too
+    sc.relabel_in(&b).await;
     Ok(json!({ "path": sc.display(&b) }))
 }
 
@@ -375,20 +417,9 @@ pub async fn open(owner: &str, path: &str, mode: OpenMode) -> R<(Value, OwnedFd)
         .await
 }
 
-fn archive_kind(name: &str) -> Option<&'static str> {
-    let n = name.to_ascii_lowercase();
-    if n.ends_with(".zip") {
-        Some("zip")
-    } else if n.ends_with(".tar") || n.ends_with(".tar.gz") || n.ends_with(".tgz") || n.ends_with(".tar.bz2") || n.ends_with(".tar.xz") || n.ends_with(".tar.zst") {
-        Some("tar")
-    } else {
-        None
-    }
-}
-
 pub async fn extract(owner: &str, archive: &str, dest: &str, log: &Log) -> R<Value> {
     let sc = scope(owner)?;
-    let kind = archive_kind(archive).ok_or("Supported archives: .zip, .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .tar.zst")?;
+    let kind = cockpit_proto::archive::kind(archive).ok_or(format!("Supported archives: {}", cockpit_proto::archive::SUPPORTED))?;
     let (a, d) = (archive.to_string(), dest.to_string());
     let (src, dst) = sc
         .blocking(move |s| {
@@ -398,8 +429,18 @@ pub async fn extract(owner: &str, archive: &str, dest: &str, log: &Log) -> R<Val
             Ok((src, dst))
         })
         .await?;
-    let r = if kind == "zip" {
+    use cockpit_proto::archive::Kind;
+    let r = if kind == Kind::Zip {
         sc.run("unzip").args(["-o", "-q"]).arg(&src).arg("-d").arg(&dst)
+    } else if kind == Kind::SevenZ {
+        let bin = sevenzip(log).await?;
+        // archives come from anywhere: list first, refuse paths that leave the folder and links/devices
+        let list = sc.run(&bin).args(["l", "-slt", "-ba", cockpit_proto::archive::SEVENZIP_TYPE, SEVENZIP_NO_PASSWORD, "--"]).arg(&src).timeout(300).output().await?;
+        if !list.ok() {
+            return Err(sevenzip_error(&list.stderr, &list.stdout));
+        }
+        cockpit_proto::archive::check_7z(&list.stdout, 0)?;
+        sc.run(&bin).args(["x", "-y", "-bd", "-bb0", cockpit_proto::archive::SEVENZIP_TYPE, SEVENZIP_NO_PASSWORD]).arg(format!("-o{}", dst.display())).arg("--").arg(&src)
     } else {
         let mut r = sc.run("tar").arg("-x").arg("-f").arg(&src).arg("-C").arg(&dst).arg("--no-same-owner");
         if src.to_string_lossy().ends_with(".zst") {
@@ -408,10 +449,42 @@ pub async fn extract(owner: &str, archive: &str, dest: &str, log: &Log) -> R<Val
         r
     };
     let code = r.stream(log).await?;
+    // whatever was unpacked (also after a partial failure) gets the labels of where it landed
+    sc.relabel_in(&dst).await;
     if code != 0 {
         return Err(format!("Extracting failed (exit {code})."));
     }
     Ok(json!({ "path": sc.display(&dst) }))
+}
+
+/// 7-Zip asks for a password on the terminal for encrypted archives; a fixed wrong one makes it fail instead.
+pub(crate) const SEVENZIP_NO_PASSWORD: &str = "-pneximus-no-password";
+
+/// The 7-Zip program (7zz on Debian 12 / Ubuntu 22.04, 7z elsewhere), installed on first use.
+pub(crate) async fn sevenzip(log: &Log) -> R<String> {
+    let find = || ["7zz", "7z", "7za"].into_iter().find(|b| crate::sys::which(b).is_some()).map(String::from);
+    if let Some(b) = find() {
+        return Ok(b);
+    }
+    log.line("7-Zip is not installed yet: installing it…");
+    let p = crate::sys::platform();
+    let mut tried = Vec::new();
+    for names in p.sevenzip_packages() {
+        match crate::pkg::install(&names, log).await {
+            Ok(()) => break,
+            Err(e) => tried.push(e),
+        }
+    }
+    find().ok_or_else(|| format!("7-Zip could not be installed ({}). Install the 7zip package, then try again.", tried.join("; ")))
+}
+
+pub(crate) fn sevenzip_error(stderr: &str, stdout: &str) -> String {
+    let all = format!("{stderr}\n{stdout}");
+    if all.contains("Wrong password") || all.contains("encrypted") {
+        return "This archive is password protected; extracting encrypted archives is not supported.".to_string();
+    }
+    let line = all.lines().map(str::trim).find(|l| l.starts_with("ERROR") || l.contains("Can not open")).unwrap_or("7-Zip could not read the archive");
+    line.to_string()
 }
 
 pub async fn compress(owner: &str, paths: Vec<String>, dest: &str, format: ArchiveFormat, log: &Log) -> R<Value> {
@@ -457,9 +530,11 @@ pub async fn compress(owner: &str, paths: Vec<String>, dest: &str, format: Archi
 /// Create folders (and an index.html placeholder) as a tenant — used by SiteApply.
 pub async fn ensure_site_dir(owner: &str, rel_dir: &str, placeholder: Option<String>) -> R<()> {
     let rel = rel_dir.to_string();
-    scope(owner)?
+    let sc = scope(owner)?;
+    let created = sc
         .blocking(move |s| {
             let p = s.resolve(&rel)?;
+            let created = first_missing(&p);
             std::fs::DirBuilder::new().recursive(true).create(&p).map_err(|e| io(&p, e))?;
             if let Some(html) = placeholder {
                 let empty = std::fs::read_dir(&p).map(|mut r| r.next().is_none()).unwrap_or(false);
@@ -468,9 +543,13 @@ pub async fn ensure_site_dir(owner: &str, rel_dir: &str, placeholder: Option<Str
                     std::fs::write(&f, html).map_err(|e| io(&f, e))?;
                 }
             }
-            Ok(())
+            Ok(created)
         })
-        .await
+        .await?;
+    if let Some(top) = created {
+        sc.relabel_in(&top).await;
+    }
+    Ok(())
 }
 
 /// Read the tail of a file as the owner (PHP error logs live in the tenant's folder).
@@ -542,9 +621,30 @@ mod tests {
     }
 
     #[test]
-    fn archives() {
-        assert_eq!(archive_kind("a.ZIP"), Some("zip"));
-        assert_eq!(archive_kind("a.tar.zst"), Some("tar"));
-        assert_eq!(archive_kind("a.rar"), None);
+    fn outermost_missing_folder() {
+        let base = crate::testutil::tempdir("files-missing");
+        assert_eq!(first_missing(&base), None);
+        assert_eq!(first_missing(&base.join("sites/new/public_html")), Some(base.join("sites")));
+        std::fs::create_dir_all(base.join("sites")).unwrap();
+        assert_eq!(first_missing(&base.join("sites/new/public_html")), Some(base.join("sites/new")));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Off RHEL (unit tests: generic Debian) the relabel step is a no-op: operations behave as before.
+    #[tokio::test]
+    async fn relabel_is_a_noop_off_rhel() {
+        assert!(!selinux::active());
+        let base = crate::testutil::tempdir("files-relabel");
+        let sc = Scope { root: base.clone(), user: None };
+        sc.relabel_in(&base.join("x")).await;
+        sc.relabel_in(Path::new("/etc")).await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sevenzip_errors() {
+        // formats and listing checks: cockpit_proto::archive (tested there)
+        assert!(sevenzip_error("ERROR: Wrong password : x", "").contains("password"));
+        assert!(sevenzip_error("", "ERROR: t.7z : Can not open the file as archive").contains("Can not open"));
     }
 }

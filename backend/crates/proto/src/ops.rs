@@ -30,10 +30,21 @@ impl ServiceVerb {
     }
 }
 
-/// Services the panel may control. Anything else is refused by the agent.
+/// Services the panel may control. Anything else is refused by the agent. Logical names (`firewall`, `php8.3-fpm`,
+/// `redis-server`; `ufw` = old name of `firewall`) are what the API and the UI use; the real unit of such a name on
+/// this host (`firewalld`, `php83-php-fpm`, `valkey`, see platform.rs) is accepted too, because the agent maps the
+/// logical name before it calls systemctl.
 pub fn controllable_service(name: &str) -> bool {
+    if controllable_logical(name) {
+        return true;
+    }
+    let host = crate::platform::host();
+    host.logical_of(name, &crate::platform::host_php()).is_some_and(|l| controllable_logical(&l))
+}
+
+fn controllable_logical(name: &str) -> bool {
     const FIXED: &[&str] = &[
-        "nginx", "mariadb", "mysql", "postgresql", "pure-ftpd", "docker", "cron", "ufw", "fail2ban", "postfix", "dovecot",
+        "nginx", "mariadb", "mysql", "postgresql", "pure-ftpd", "docker", "cron", "ufw", "firewall", "fail2ban", "postfix", "dovecot",
         "rspamd", "redis-server", "pdns", "certbot.timer", "apache2", "lshttpd", "lsws",
     ];
     if FIXED.contains(&name) {
@@ -46,7 +57,8 @@ pub fn controllable_service(name: &str) -> bool {
     false
 }
 
-/// Software the panel can install (apt). Fixed list: the agent maps each to its packages.
+/// Software the panel can install. Fixed list; the packages of each depend on the platform
+/// (`platform::Platform::component_packages`). `Ufw` is "the firewall" (firewalld on RHEL); its wire name stays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "name", rename_all = "snake_case")]
 pub enum Component {
@@ -71,10 +83,12 @@ pub enum Component {
 }
 
 impl Component {
-    /// Every component the packages page lists (one row per offered PHP version).
+    /// Every component the packages page lists (one row per offered PHP version) on this host's platform
+    /// (Debian: PHP_VERSIONS and the LiteSpeed rows, as before the port; Arch: the PHP slots, no LiteSpeed).
     pub fn all() -> Vec<Component> {
+        let host = crate::platform::host();
         let mut v = vec![Component::Nginx];
-        v.extend(crate::php::PHP_VERSIONS.iter().map(|x| Component::Php { version: x.to_string() }));
+        v.extend(crate::platform::host_php().offered_versions().into_iter().map(|version| Component::Php { version }));
         v.extend([
             Component::Mariadb,
             Component::Postgresql,
@@ -86,9 +100,13 @@ impl Component {
             Component::Zstd,
             Component::Modsecurity,
             Component::Apache,
-            Component::Openlitespeed,
         ]);
-        v.extend(crate::php::LSPHP_VERSIONS.iter().map(|x| Component::Lsphp { version: x.to_string() }));
+        if host.supports(crate::platform::Feature::Openlitespeed) {
+            v.push(Component::Openlitespeed);
+        }
+        if host.supports(crate::platform::Feature::Lsphp) {
+            v.extend(crate::php::LSPHP_VERSIONS.iter().map(|x| Component::Lsphp { version: x.to_string() }));
+        }
         v
     }
 
@@ -101,7 +119,10 @@ impl Component {
             Component::PureFtpd => "Pure-FTPd".into(),
             Component::Certbot => "Certbot".into(),
             Component::Docker => "Docker".into(),
-            Component::Ufw => "UFW firewall".into(),
+            Component::Ufw => match crate::platform::host().firewall() {
+                crate::platform::FirewallKind::Ufw => "UFW firewall".into(),
+                crate::platform::FirewallKind::Firewalld => "firewalld".into(),
+            },
             Component::Fail2ban => "Fail2ban".into(),
             Component::Zstd => "zstd".into(),
             Component::Modsecurity => "ModSecurity".into(),
@@ -111,28 +132,15 @@ impl Component {
         }
     }
 
-    /// Debian packages that make the component (the first one decides "installed" and the version shown).
+    /// Packages that make the component on this host (the first one decides "installed" and the version shown).
+    /// Delegates to `platform::host().component_packages` (Debian: the list used before the port).
     pub fn packages(&self) -> Vec<String> {
-        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        match self {
-            Component::Nginx => v(&["nginx"]),
-            Component::Php { version } => vec![format!("php{version}-fpm"), format!("php{version}-cli"), format!("php{version}-common")],
-            Component::Mariadb => v(&["mariadb-server", "mariadb-client"]),
-            Component::Postgresql => v(&["postgresql"]),
-            Component::PureFtpd => v(&["pure-ftpd", "pure-ftpd-common"]),
-            Component::Certbot => v(&["certbot", "python3-certbot-dns-cloudflare"]),
-            Component::Docker => v(&["docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin", "docker-buildx-plugin"]),
-            Component::Ufw => v(&["ufw"]),
-            Component::Fail2ban => v(&["fail2ban"]),
-            Component::Zstd => v(&["zstd"]),
-            Component::Modsecurity => v(&["libmodsecurity3", "modsecurity-crs"]),
-            Component::Apache => v(&["apache2"]),
-            Component::Openlitespeed => v(&["openlitespeed"]),
-            Component::Lsphp { version } => {
-                let t = crate::php::lsphp_tag(version);
-                vec![format!("lsphp{t}"), format!("lsphp{t}-common"), format!("lsphp{t}-mysql"), format!("lsphp{t}-curl"), format!("lsphp{t}-intl"), format!("lsphp{t}-opcache")]
-            }
-        }
+        crate::platform::host().component_packages(self)
+    }
+
+    /// The same on a given platform.
+    pub fn packages_on(&self, p: &crate::platform::Platform) -> Vec<String> {
+        p.component_packages(self)
     }
 }
 
@@ -198,6 +206,8 @@ pub enum Op {
     Ping,
     /// OS, kernel, installed versions (nginx, php, mariadb, postgres, pure-ftpd, docker, certbot)
     Inventory,
+    /// the platform of this host + probed facts → platform::PlatformInfo (docs/PLATFORMS.md)
+    Platform,
 
     // ---- services and packages
     ServiceStatus { services: Vec<String> },
@@ -270,6 +280,16 @@ pub enum Op {
     /// Container file manager, stopped container: delete / mkdir / rename inside one of its volume or bind mounts,
     /// on the host mountpoint (the agent inspects the container itself and refuses running containers and escapes).
     ContainerMountFs { container: String, path: String, action: crate::cfiles::MountFsAction },
+    /// unpack a .zip / .7z / .tar* that is inside a container into a folder of it (copied out, checked, unpacked on
+    /// the host as `nobody`, copied back owned by `uid:gid`); works running or stopped, needs nothing in the image
+    ContainerExtract { container: String, archive: String, dest: String, uid: u32, gid: u32 },
+    /// security review X1: right before the panel starts/recreates a container, re-check its bind sources: walked
+    /// without following symlinks below the tenant base / stack folder, and for a tenant's container (`owner`)
+    /// still inside that tenant's home or stack folder
+    DockerBindsCheck { owner: Option<String>, sources: Vec<String> },
+    /// security review X1: after a start (Docker `start` event) of a tenant's container: the bind mounts the
+    /// kernel made must come from the tenant's folders, else the agent stops the container and answers an error
+    DockerMountsVerify { owner: String, container: String },
     FsCopy { owner: String, from: String, to: String },
     FsChmod { owner: String, path: String, mode: String, recursive: bool },
     /// answers with an open file descriptor (SCM_RIGHTS) opened as the owner
@@ -280,11 +300,11 @@ pub enum Op {
     // ---- terminal: answers with the PTY master (SCM_RIGHTS) of a login shell as `user`
     TerminalOpen { user: String, cols: u16, rows: u16 },
 
-    // ---- cron: /etc/cron.d/cockpit-<linux user>, all the owner's jobs at once
+    // ---- cron: /etc/cron.d/neximus-<linux user>, all the owner's jobs at once
     CronWrite { owner: String, jobs: Vec<CronEntry> },
     CronRun { owner: String, command: String },
 
-    // ---- backups: archives in /var/lib/cockpit/backups/<owner>/ (readable by the API)
+    // ---- backups: archives in /var/lib/neximus/backups/<owner>/ (readable by the API)
     BackupPaths { owner: String, paths: Vec<String>, file: String },
     RestorePaths { owner: String, file: String, dest: String },
     /// Move per-item backup archives from one owner's backup folder to another's (ownership transfer).
@@ -293,16 +313,29 @@ pub enum Op {
     // ---- databases: create the panel's admin logins (unix-socket root access), once
     DbBootstrap { engine: DbEngine, password: String },
 
-    // ---- firewall (ufw)
+    // ---- firewall (ufw; firewalld on RHEL)
     FirewallStatus,
     FirewallRule { action: FwAction, port: String, proto: FwProto, from: Option<String>, comment: Option<String> },
-    FirewallDelete { number: u32 },
+    /// `id`: the rule id the status listed for that number (firewalld has no rule numbers: the agent re-lists and
+    /// refuses a stale number); None = by number only (ufw, older clients)
+    FirewallDelete {
+        number: u32,
+        #[serde(default)]
+        id: Option<String>,
+    },
     FirewallEnable { enabled: bool },
 
     // ---- mail (postfix + dovecot on the aaPanel-style SQLite database)
     MailOverview,
     MailDomainUpsert { domain: String, active: bool, mailbox_quota_mb: u64, quota_mb: u64 },
     MailDomainDelete { domain: String },
+    /// security review M2: (panel username, its mail domains) → the local-senders map for rspamd's DKIM signing of
+    /// local (PHP) mail, rspamd's DKIM policy and postfix's sender login check (idempotent; no-op without mail)
+    /// (`senders` absent: the map is kept as it is, e.g. from the installer)
+    MailSenderPolicy {
+        #[serde(default)]
+        senders: Option<Vec<(String, Vec<String>)>>,
+    },
     MailboxUpsert { address: String, password: Option<String>, full_name: String, quota_mb: u64, active: bool },
     MailboxDelete { address: String, remove_mail: bool },
     MailAliasUpsert { address: String, goto: Vec<String>, active: bool },
@@ -324,7 +357,7 @@ pub enum Op {
     ModsecStatus,
     /// {installed, running, jails: [{name, enabled, currently_banned, total_banned, banned_ips}]}
     Fail2banStatus,
-    /// writes /etc/fail2ban/jail.d/cockpit.local (+ cockpit filters) and reloads
+    /// writes /etc/fail2ban/jail.d/neximus.local (+ the panel's filters) and reloads
     Fail2banConfigure { settings: F2bSettings },
     Fail2banBan { jail: String, ip: String },
     /// jail None = every jail
@@ -410,7 +443,7 @@ pub enum Op {
     SiteProbe { domains: Vec<String>, https: bool },
     /// the site's .htaccess (in its web root), read as the tenant: {path, content, exists}
     HtaccessRead { owner: String, site: String, web_root: String },
-    /// write it as the tenant (previous copy kept in /var/lib/cockpit/htaccess/<site>/), probe the domains, restore
+    /// write it as the tenant (previous copy kept in /var/lib/neximus/htaccess/<site>/), probe the domains, restore
     /// it when a domain turns into 500 (error: the engine's error log tail)
     HtaccessWrite { site: SiteSpec, content: String },
     /// empty the LSCache storage of an OpenLiteSpeed site
@@ -446,7 +479,7 @@ pub enum Op {
     /// /var/log/mysql); PostgreSQL: the cluster's server log
     DbSlowLog { engine: DbEngine, path: Option<String>, limit: u32 },
     /// remote access for `sources` (CIDR/addresses): listen on all addresses + TLS (CA and server certificate made
-    /// once; `san` = names/IPs in the certificate) when not empty, ufw rules tagged cockpit-db-<engine> on `port`
+    /// once; `san` = names/IPs in the certificate) when not empty, firewall rules (ufw or firewalld) tagged neximus-db-<engine> on `port`
     /// reconciled, pg_hba block rewritten (PostgreSQL). Never restarts: the API tells the user when one is needed.
     DbRemoteApply { engine: DbEngine, sources: Vec<String>, port: u16, hba: Vec<crate::dbtune::HbaEntry>, san: Vec<String> },
     /// {listen_configured, tls: {enabled, ca_pem, fingerprint}, rules: [source]}
@@ -471,7 +504,7 @@ pub enum Op {
     WebmailStatus,
     /// site folders → the Roundcube installations among them: [{dir, config, db_name, db_user}]
     WebmailRoundcubeFind { dirs: Vec<String> },
-    /// `cockpit-webmail import-roundcube --config <config>` → its JSON {users, identities, contacts}
+    /// `neximus-webmail import-roundcube --config <config>` → its JSON {users, identities, contacts}
     WebmailImportRoundcube { config: String },
 
     // ---- full server backup (phase 7; see fullbackup.rs and docs/API.md)
@@ -522,11 +555,11 @@ pub enum Op {
     // ---- phase 12 F1 health center / F14 cleanup + Redis migration (maintenance.rs, docs/API.md)
     /// reboot-required, upgradable packages, unattended-upgrades state, apt busy, admin password file, ufw/fail2ban
     HealthProbe { blacklist: Vec<String> },
-    /// write /etc/apt/apt.conf.d/52cockpit-unattended (validated with apt-config dump, restored on failure)
+    /// write /etc/apt/apt.conf.d/52neximus-unattended (validated with apt-config dump, restored on failure)
     UnattendedConfig { enabled: bool, blacklist: Vec<String> },
     /// unattended-upgrade -v now (honours the blacklist; mail/Redis/Docker not restarted); streams
     SecurityUpdatesRun,
-    /// reboot after `delay_secs` through a transient timer (cockpit-reboot)
+    /// reboot after `delay_secs` through a transient timer (neximus-reboot)
     RebootSchedule { delay_secs: u32 },
     RebootCancel,
     /// sizes of what the cleanup can remove; `known_backups` = "<dir>/<file>" the panel knows, `owners` = the backup
@@ -716,7 +749,7 @@ impl Op {
     pub fn check(&self) -> V {
         use validate as v;
         match self {
-            Op::Ping | Op::Inventory | Op::NginxBootstrap | Op::PhpVersions | Op::CertList | Op::FirewallStatus | Op::MailOverview => Ok(()),
+            Op::Ping | Op::Inventory | Op::Platform | Op::NginxBootstrap | Op::PhpVersions | Op::CertList | Op::FirewallStatus | Op::MailOverview => Ok(()),
             Op::ServiceStatus { services } => services.iter().try_for_each(|s| v::service(s)),
             Op::ServiceAction { service, .. } => {
                 v::service(service)?;
@@ -818,6 +851,31 @@ impl Op {
                 paths.iter().try_for_each(|p| v::rel_path(p))
             }
             Op::FsRename { owner, from, to } | Op::FsCopy { owner, from, to } => v::fs_owner(owner).and(v::rel_path(from)).and(v::rel_path(to)),
+            Op::ContainerExtract { container, archive, dest, .. } => {
+                crate::cfiles::container_ref(container)?;
+                let a = crate::cfiles::container_path(archive)?;
+                let d = crate::cfiles::container_path(dest)?;
+                if crate::cfiles::is_protected(&d) || crate::cfiles::is_protected(&a) {
+                    return Err("That path cannot be used.".into());
+                }
+                crate::archive::kind(&a).map(|_| ()).ok_or_else(|| format!("Supported archives: {}", crate::archive::SUPPORTED))
+            }
+            Op::DockerBindsCheck { owner, sources } => {
+                if let Some(o) = owner {
+                    v::username(o)?;
+                }
+                if sources.len() > 256 {
+                    return Err("Too many mounts.".into());
+                }
+                sources.iter().try_for_each(|s| {
+                    if s.starts_with('/') && s.len() <= 4096 && !s.contains('\0') {
+                        Ok(())
+                    } else {
+                        Err(format!("\"{s}\" is not an absolute path."))
+                    }
+                })
+            }
+            Op::DockerMountsVerify { owner, container } => v::username(owner).and(crate::cfiles::container_ref(container)),
             Op::ContainerMountFs { container, path, action } => {
                 crate::cfiles::container_ref(container)?;
                 let p = crate::cfiles::container_path(path)?;
@@ -879,8 +937,18 @@ impl Op {
                 }
                 Ok(())
             }
+            Op::FirewallDelete { id: Some(id), .. } => {
+                if id.is_empty() || id.len() > 600 || id.chars().any(|c| c.is_control()) {
+                    return Err("Firewall rule id: 1-600 characters, no control characters.".into());
+                }
+                Ok(())
+            }
             Op::FirewallDelete { .. } | Op::FirewallEnable { .. } => Ok(()),
             Op::MailDomainUpsert { domain, .. } | Op::MailDomainDelete { domain } => v::domain(domain),
+            Op::MailSenderPolicy { senders } => senders.iter().flatten().try_for_each(|(u, ds)| {
+                v::username(u)?;
+                ds.iter().try_for_each(|d| v::domain(d))
+            }),
             Op::MailboxUpsert { address, password, full_name, .. } => {
                 mail_address(address)?;
                 if let Some(p) = password {
@@ -1376,6 +1444,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn container_extract_checks() {
+        let op = |a: &str, d: &str| Op::ContainerExtract { container: "web-1".into(), archive: a.into(), dest: d.into(), uid: 33, gid: 33 }.check();
+        assert!(op("/srv/app/site.7z", "/srv/app").is_ok());
+        assert!(op("/srv/site.tar.gz", "/var/www/html").is_ok());
+        assert!(op("/srv/site.rar", "/srv").is_err(), "unsupported format");
+        assert!(op("/srv/a.zip", "/proc").is_err(), "protected destination");
+        assert!(op("/srv/a.zip", "/").is_err(), "the root folder");
+        assert!(op("/srv/../etc/a.zip", "/srv").is_err(), "dot-dot");
+        assert!(op("srv/a.zip", "/srv").is_err(), "relative");
+        assert!(Op::ContainerExtract { container: "-bad".into(), archive: "/a.zip".into(), dest: "/srv".into(), uid: 0, gid: 0 }.check().is_err());
+        let j = serde_json::to_value(Op::ContainerExtract { container: "c".into(), archive: "/a.7z".into(), dest: "/d".into(), uid: 1, gid: 2 }).unwrap();
+        assert_eq!(j["op"], "container_extract");
+    }
+
+    #[test]
     fn op_json_shape() {
         let op = Op::ServiceAction { service: "nginx".into(), verb: ServiceVerb::Reload };
         let s = serde_json::to_string(&op).unwrap();
@@ -1383,6 +1466,24 @@ mod tests {
         assert!(op.check().is_ok());
         assert!(Op::ServiceAction { service: "sshd".into(), verb: ServiceVerb::Stop }.check().is_err());
         assert!(Op::ServiceAction { service: "php8.3-fpm".into(), verb: ServiceVerb::Stop }.check().is_ok());
+        // platform port: logical `firewall` (ufw kept), the Debian host's units, the new op, firewall rule ids
+        assert!(Op::ServiceAction { service: "firewall".into(), verb: ServiceVerb::Restart }.check().is_ok());
+        assert!(Op::ServiceAction { service: "ufw".into(), verb: ServiceVerb::Restart }.check().is_ok());
+        assert!(controllable_service("cron") && !controllable_service("crond") && !controllable_service("ssh"));
+        assert_eq!(serde_json::to_string(&Op::Platform).unwrap(), r#"{"op":"platform"}"#);
+        let old: Op = serde_json::from_str(r#"{"op":"firewall_delete","number":3}"#).unwrap();
+        assert_eq!(old, Op::FirewallDelete { number: 3, id: None });
+        assert!(Op::FirewallDelete { number: 3, id: Some("port:80/tcp".into()) }.check().is_ok());
+        assert!(Op::FirewallDelete { number: 3, id: Some("x\ny".into()) }.check().is_err());
+        assert!(Op::FirewallDelete { number: 3, id: Some(String::new()) }.check().is_err());
+        // Debian host: the component rows and packages of release 0.1
+        let all = Component::all();
+        assert!(all.contains(&Component::Openlitespeed) && all.contains(&Component::Lsphp { version: "8.3".into() }));
+        assert_eq!(all.iter().filter(|c| matches!(c, Component::Php { .. })).count(), crate::php::PHP_VERSIONS.len());
+        assert_eq!(Component::Mariadb.packages(), ["mariadb-server", "mariadb-client"]);
+        assert_eq!(Component::Ufw.label(), "UFW firewall");
+        let rocky = crate::platform::detect("ID=rocky\nVERSION_ID=9.5\n").unwrap();
+        assert_eq!(Component::Ufw.packages_on(&rocky), ["firewalld"]);
         assert!(Op::FsList { owner: "budi".into(), path: "../x".into() }.check().is_err());
         assert!(Op::FsList { owner: "budi:sites/shop".into(), path: "a".into() }.check().is_ok());
         for bad in ["budi:sites/../x", "budi:logs", "root:sites/x", "budi:sites/a/b", "budi:"] {

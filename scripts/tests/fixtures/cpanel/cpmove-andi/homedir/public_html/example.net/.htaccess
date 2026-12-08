@@ -1,0 +1,7 @@
+RewriteEngine On
+RewriteCond %{HTTPS} off
+RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+RewriteRule ^old-page$ /new-page [R=301,L]
+php_value upload_max_filesize 64M
+php_flag display_errors Off
+Header set X-Frame-Options SAMEORIGIN

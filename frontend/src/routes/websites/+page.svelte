@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { sourceLabel } from '#lib/format.ts';
 	import DataTable, { type Col, type Filter, type BulkAction } from '#lib/components/DataTable.svelte';
 	import { runBulk } from '#lib/bulk.svelte.ts';
 	import { t } from '#lib/i18n.svelte.ts';
@@ -282,7 +283,7 @@
 			</Empty>
 		{/snippet}
 		{#snippet row(w)}
-			<td data-label={t("Name")}><a class="font-medium link" href="/websites/{w.id}">{w.name}</a>{#if w.source === 'aapanel'}<span class="pill pill-violet ml-1.5">{t("aaPanel")}</span>{/if}<RoleBadge item={w} owner={w.owner} compact />{#if w.staging_of}<span class="pill pill-violet ml-1.5" title={t('Staging copy of {name}', { name: nameOf(w.staging_of) })}><GitBranch size={11} /> {t('staging')}</span>{/if}</td>
+			<td data-label={t("Name")}><a class="font-medium link" href="/websites/{w.id}">{w.name}</a>{#if sourceLabel(w.source)}<span class="pill pill-violet ml-1.5">{sourceLabel(w.source)}</span>{/if}<RoleBadge item={w} owner={w.owner} compact />{#if w.staging_of}<span class="pill pill-violet ml-1.5" title={t('Staging copy of {name}', { name: nameOf(w.staging_of) })}><GitBranch size={11} /> {t('staging')}</span>{/if}</td>
 			<td data-label={t("Domains")}>
 				<a class="inline-flex items-center gap-1 hover:underline" href="{w.cert_id ? 'https' : 'http'}://{w.domains[0]}" target="_blank" rel="noreferrer">{w.domains[0]} <ExternalLink size={11} class="text-zinc-400" /></a>
 				{#if w.domains.length > 1}<span class="text-xs muted">+{w.domains.length - 1}</span>{/if}

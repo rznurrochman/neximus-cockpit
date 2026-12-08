@@ -1,0 +1,2 @@
+bash is affected by arbitrary code execution. Critical risk! Update to at least 4.3.027-1!
+libxml2 is affected by arbitrary code execution, denial of service, arbitrary code execution, multiple issues, denial of service. Critical risk! Update to at least 2.14.4-1!

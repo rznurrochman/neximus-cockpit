@@ -1,8 +1,9 @@
-//! The contract between the web API (`cockpit`, non-root) and the root agent (`cockpit-agent`): typed operations
+//! The contract between the web API (`neximus`, non-root) and the root agent (`neximus-agent`): typed operations
 //! (never shell text), the specs of what the agent writes (sites, proxies, PHP pools), input validation shared by
 //! both sides, and the nginx / PHP-FPM templates. The agent validates every request again: the API is not trusted
 //! to have done it.
 pub mod apprun;
+pub mod archive;
 pub mod bot;
 pub mod cfiles;
 pub mod dbtune;
@@ -17,6 +18,7 @@ pub mod nginxconf;
 pub mod ops;
 pub mod paths;
 pub mod php;
+pub mod platform;
 pub mod protect;
 pub mod render;
 pub mod rewrite;

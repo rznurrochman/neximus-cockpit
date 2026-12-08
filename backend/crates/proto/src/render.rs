@@ -237,7 +237,7 @@ fn backend_body(site: &SiteSpec, port: u16) -> Vec<String> {
     b
 }
 
-/// /etc/nginx/cockpit/sites/<name>.conf of a website.
+/// /etc/nginx/neximus/sites/<name>.conf of a website.
 pub fn site_config(site: &SiteSpec, ctx: &Ctx) -> String {
     let mut body = waf_lines(&site.name, &site.waf);
     body.extend(crate::protect::server_lines(&site.name, &site.waf.protection, site.waf.rate_limit_rps > 0));
@@ -256,8 +256,9 @@ fn app_body(site: &SiteSpec, app: &crate::apprun::AppSpec) -> Vec<String> {
     b.extend(site.hardening.nginx_lines(false));
     let upstream = match app.listen {
         crate::apprun::ListenMode::Port => format!("http://127.0.0.1:{}", app.port),
-        // the socket folder is reachable by the web group only: no other local process can stand in for the app
-        crate::apprun::ListenMode::Socket => format!("http://unix:{}:", crate::apprun::socket_path(&site.name)),
+        // root's hard link of the app's socket (security review L5): reachable by the web group only, and the tenant
+        // cannot point it anywhere else
+        crate::apprun::ListenMode::Socket => format!("http://unix:{}:", crate::apprun::proxy_socket_path(&site.name)),
     };
     b.push(format!(
         "location / {{\n    proxy_pass {upstream};\n    include {NGINX_SNIPPETS}/proxy.conf;\n    include {NGINX_SNIPPETS}/websocket.conf;\n    proxy_read_timeout 3600s;\n}}"
@@ -265,7 +266,7 @@ fn app_body(site: &SiteSpec, app: &crate::apprun::AppSpec) -> Vec<String> {
     b
 }
 
-/// /etc/nginx/cockpit/sites/<name>.conf of a reverse proxy.
+/// /etc/nginx/neximus/sites/<name>.conf of a reverse proxy.
 pub fn proxy_config(p: &ProxySpec, ctx: &Ctx) -> String {
     let mut body = waf_lines(&p.name, &p.waf);
     body.extend(crate::protect::server_lines(&p.name, &p.waf.protection, p.waf.rate_limit_rps > 0));
@@ -308,6 +309,18 @@ fn host_for_url(h: &str) -> String {
     }
 }
 
+/// The PEAR directory a site's PHP build may read under open_basedir (Debian: /usr/share/php as before the port; Remi:
+/// /opt/remi/php<XY>/root/usr/share/pear; Arch: /usr/share/pear). A version the layout does not know falls back to
+/// the family's directory.
+pub fn pear_dir(php: &crate::platform::PhpLayout, version: Option<&str>) -> String {
+    version
+        .and_then(|v| php.resolve(v))
+        .or_else(|| php.resolve("current"))
+        .or_else(|| php.resolve(crate::php::PHP_VERSIONS.last().copied().unwrap_or("8.3")))
+        .map(|b| b.pear_dir())
+        .unwrap_or_else(|| "/usr/share/php".into())
+}
+
 /// PHP-FPM pool of a site: /etc/php/<v>/fpm/pool.d/cockpit-<name>.conf
 pub fn php_pool(site: &SiteSpec, ctx: &Ctx) -> String {
     let user = paths::linux_user(&site.owner);
@@ -344,7 +357,8 @@ pub fn php_pool(site: &SiteSpec, ctx: &Ctx) -> String {
         format!("env[TMPDIR] = {home}/tmp"),
     ];
     if p.open_basedir {
-        lines.push(format!("php_admin_value[open_basedir] = {base}/:{home}/tmp/:/tmp/:/usr/share/php/:/dev/urandom"));
+        let pear = pear_dir(&crate::platform::host_php(), site.php_version.as_deref());
+        lines.push(format!("php_admin_value[open_basedir] = {base}/:{home}/tmp/:/tmp/:{pear}/:/dev/urandom"));
     }
     lines.push(format!("php_admin_value[max_input_vars] = {}", p.max_input_vars));
     if let Some(tz) = &p.timezone {
@@ -411,8 +425,8 @@ pub fn base_files(ctx: &Ctx) -> Vec<(String, String)> {
     ]
 }
 
-pub const PANEL_DOMAIN_CONF: &str = "/etc/nginx/cockpit/http/12-panel-domain.conf";
-pub const PANEL_HTPASSWD: &str = "/etc/nginx/cockpit/panel.htpasswd";
+pub const PANEL_DOMAIN_CONF: &str = "/etc/nginx/neximus/http/12-panel-domain.conf";
+pub const PANEL_HTPASSWD: &str = "/etc/nginx/neximus/panel.htpasswd";
 
 /// The panel on its own domain: port 80 (ACME + redirect once there is a certificate) and 443 with the light WAF
 /// (block), an optional basic auth gate, and a login rate limit. The API token travels in X-Cockpit-Token, so
@@ -461,11 +475,11 @@ pub fn panel_domain_config(domain: &str, cert: Option<(String, String)>, basic_a
     out
 }
 
-// ---- Webmail (phase 6): webmail.<mail domain> → cockpit-webmail on 127.0.0.1:7810 (docs/WEBMAIL.md)
+// ---- Webmail (phase 6): webmail.<mail domain> → neximus-webmail on 127.0.0.1:7810 (docs/WEBMAIL.md)
 
 pub const WEBMAIL_PORT: u16 = 7810;
 /// login rate-limit zone shared by every webmail vhost (one definition in the http context)
-pub const WEBMAIL_ZONE_CONF: &str = "/etc/nginx/cockpit/http/29-webmail-zone.conf";
+pub const WEBMAIL_ZONE_CONF: &str = "/etc/nginx/neximus/http/29-webmail-zone.conf";
 
 pub fn webmail_zone_config() -> String {
     format!("{MARK}\n# 10 webmail login attempts per minute and IP\nlimit_req_zone $binary_remote_addr zone=cockpit_webmail_login:1m rate=10r/m;\n")
@@ -543,19 +557,35 @@ pub fn panel_config(port: u16, api_port: u16, ctx: &Ctx) -> String {
 // Per site/proxy:
 //   http/waf-<name>.conf  its limit_req_zone (when it has a rate limit)
 //   modsec/<name>.conf    `modsecurity on; modsecurity_rules_file ...` (nginx side, emptied if the module breaks)
-//   /etc/cockpit/modsec/sites/<name>.conf   its ModSecurity rules (base + CRS + paranoia + exclusions)
+//   /etc/neximus/modsec/sites/<name>.conf   its ModSecurity rules (base + CRS + paranoia + exclusions)
 //
 // The light rules only look at the request line and the user agent (never cookies or bodies): cheap, and
 // WordPress/Laravel admin forms (POST bodies) cannot trigger them.
 // ======================================================================================================
 pub const WAF_LOG: &str = "/var/log/nginx/cockpit/waf.log";
-pub const WAF_DIR: &str = "/etc/nginx/cockpit/waf";
-pub const MODSEC_NGINX_DIR: &str = "/etc/nginx/cockpit/modsec";
-pub const MODSEC_DIR: &str = "/etc/cockpit/modsec";
+pub const WAF_DIR: &str = "/etc/nginx/neximus/waf";
+pub const MODSEC_NGINX_DIR: &str = "/etc/nginx/neximus/modsec";
+pub const MODSEC_DIR: &str = "/etc/neximus/modsec";
 pub const MODSEC_AUDIT_LOG: &str = "/var/log/nginx/cockpit/modsec_audit.log";
 /// OWASP CRS 3.3 from the distro package `modsecurity-crs` (Ubuntu 22.04/24.04, Debian 12)
 pub const CRS_SETUP: &str = "/etc/modsecurity/crs/crs-setup.conf";
 pub const CRS_RULES: &str = "/usr/share/modsecurity-crs/rules";
+/// RHEL family and Arch have no CRS package for nginx (EPEL's mod_security_crs is Apache's, Arch has it in the AUR
+/// only): the panel unpacks this release into `CrsLayout::Owned { dir }`/<version> and points `<dir>/current` at it.
+/// Same 3.3 series as Debian/Ubuntu (the per-site settings use 3.3 variables: tx.crs_exclusions_*, paranoia).
+pub const CRS_VERSION: &str = "3.3.10";
+pub const CRS_URL: &str = "https://github.com/coreruleset/coreruleset/releases/download/v3.3.10/coreruleset-3.3.10-minimal.tar.gz";
+/// sha256 of coreruleset-3.3.10-minimal.tar.gz (its .asc signature checked against the CRS key
+/// 3600 6F0E 0BA1 6783 2158 8211 38EE ACA1 AB8A 6E72, 2026-12-07)
+pub const CRS_SHA256: &str = "0c35a9e14f8af3cf02fc29eaae807312c6555d0f9bfa306274268ab5913c1110";
+
+/// (crs-setup.conf, rules directory) of a CRS layout. Debian: the package's paths (the constants above).
+pub fn crs_paths(layout: &crate::platform::CrsLayout) -> (String, String) {
+    match layout {
+        crate::platform::CrsLayout::Packaged { setup, rules } => (setup.clone(), rules.clone()),
+        crate::platform::CrsLayout::Owned { dir } => (format!("{dir}/current/crs-setup.conf"), format!("{dir}/current/rules")),
+    }
+}
 
 /// Cloudflare's published ranges (https://www.cloudflare.com/ips/): behind its proxy every request would come
 /// from these, which would make rate limits and bans hit Cloudflare instead of the visitor.
@@ -749,19 +779,25 @@ pub fn modsec_snippet(name: &str, waf: &WafSite) -> Option<String> {
 
 /// ModSecurity rules of a site: shared base, engine mode, CRS with its paranoia level and app exclusions.
 pub fn modsec_rules(name: &str, waf: &WafSite) -> Option<String> {
+    modsec_rules_with(name, waf, &crate::platform::host().crs())
+}
+
+/// `modsec_rules` for a given CRS layout (tests, other platforms).
+pub fn modsec_rules_with(name: &str, waf: &WafSite, crs: &crate::platform::CrsLayout) -> Option<String> {
     let engine = match waf.modsecurity {
         WafMode::Off => return None,
         WafMode::Log => "DetectionOnly",
         WafMode::Block => "On",
     };
     let p = waf.paranoia.clamp(1, 4);
-    let mut s = format!("# Managed by Neximus Cockpit: ModSecurity rules of {name}. Changes made here are overwritten.\nInclude {MODSEC_DIR}/base.conf\nSecRuleEngine {engine}\nInclude {CRS_SETUP}\n");
+    let (crs_setup, crs_rules) = crs_paths(crs);
+    let mut s = format!("# Managed by Neximus Cockpit: ModSecurity rules of {name}. Changes made here are overwritten.\nInclude {MODSEC_DIR}/base.conf\nSecRuleEngine {engine}\nInclude {crs_setup}\n");
     s.push_str(&format!("SecAction \"id:900000,phase:1,nolog,pass,t:none,setvar:tx.paranoia_level={p},setvar:tx.blocking_paranoia_level={p}\"\n"));
     if !waf.app_exclusions.is_empty() {
         let vars: Vec<String> = waf.app_exclusions.iter().map(|e| format!("setvar:tx.crs_exclusions_{e}=1")).collect();
         s.push_str(&format!("SecAction \"id:900130,phase:1,nolog,pass,t:none,{}\"\n", vars.join(",")));
     }
-    s.push_str(&format!("Include {CRS_RULES}/*.conf\n"));
+    s.push_str(&format!("Include {crs_rules}/*.conf\n"));
     if !waf.disabled_rules.is_empty() {
         let ids: Vec<String> = waf.disabled_rules.iter().map(|i| i.to_string()).collect();
         s.push_str(&format!("SecRuleRemoveById {}\n", ids.join(" ")));
@@ -769,7 +805,7 @@ pub fn modsec_rules(name: &str, waf: &WafSite) -> Option<String> {
     Some(s)
 }
 
-/// /etc/cockpit/modsec/base.conf: request body handling and the JSON audit log, shared by every site.
+/// /etc/neximus/modsec/base.conf: request body handling and the JSON audit log, shared by every site.
 pub fn modsec_base() -> String {
     format!(
         "# Managed by Neximus Cockpit. Changes made here are overwritten.\n\
@@ -867,7 +903,7 @@ mod tests {
         assert!(c.contains("Strict-Transport-Security"));
         assert!(c.contains("acme.conf"));
         assert!(c.contains("$cockpit_waf_ipblock"));
-        assert_eq!(webmail_conf_path("webmail.example.com"), "/etc/nginx/cockpit/http/30-webmail-webmail-example-com.conf");
+        assert_eq!(webmail_conf_path("webmail.example.com"), "/etc/nginx/neximus/http/30-webmail-webmail-example-com.conf");
         // one proxy_read_timeout per location
         for block in c.split("location ").skip(1) {
             let b = block.split('}').next().unwrap_or("");
@@ -1127,8 +1163,8 @@ mod waf_tests {
     fn modsecurity_files() {
         let w = WafSite { modsecurity: WafMode::Block, paranoia: 2, app_exclusions: vec!["wordpress".into()], disabled_rules: vec![942100, 920350], ..WafSite::default() };
         let conf = site_config(&site(w.clone()), &Ctx::default());
-        assert!(conf.contains("include /etc/nginx/cockpit/modsec/shop.conf;"));
-        assert!(modsec_snippet("shop", &w).unwrap().contains("modsecurity_rules_file /etc/cockpit/modsec/sites/shop.conf;"));
+        assert!(conf.contains("include /etc/nginx/neximus/modsec/shop.conf;"));
+        assert!(modsec_snippet("shop", &w).unwrap().contains("modsecurity_rules_file /etc/neximus/modsec/sites/shop.conf;"));
         let r = modsec_rules("shop", &w).unwrap();
         assert!(r.contains("SecRuleEngine On"));
         assert!(r.contains("tx.paranoia_level=2"));
@@ -1139,6 +1175,47 @@ mod waf_tests {
         assert!(detect.contains("SecRuleEngine DetectionOnly"));
         assert!(modsec_rules("shop", &WafSite::default()).is_none());
         assert!(modsec_base().contains("SecAuditLogFormat JSON"));
+    }
+
+    #[test]
+    fn crs_paths_per_family() {
+        use crate::platform::{Family, Platform};
+        // Debian: the modsecurity-crs package, byte for byte what release 0.2 wrote
+        let (setup, rules) = crs_paths(&Platform::generic(Family::Debian).crs());
+        assert_eq!((setup.as_str(), rules.as_str()), (CRS_SETUP, CRS_RULES));
+        let r = modsec_rules("shop", &WafSite { modsecurity: WafMode::Block, ..WafSite::default() }).unwrap();
+        assert_eq!(
+            r,
+            "# Managed by Neximus Cockpit: ModSecurity rules of shop. Changes made here are overwritten.\nInclude /etc/neximus/modsec/base.conf\nSecRuleEngine On\nInclude /etc/modsecurity/crs/crs-setup.conf\nSecAction \"id:900000,phase:1,nolog,pass,t:none,setvar:tx.paranoia_level=1,setvar:tx.blocking_paranoia_level=1\"\nInclude /usr/share/modsecurity-crs/rules/*.conf\n"
+        );
+        // RHEL and Arch: the panel's CRS copy, through the `current` link
+        for f in [Family::Rhel, Family::Arch] {
+            let (setup, rules) = crs_paths(&Platform::generic(f).crs());
+            assert_eq!(setup, "/usr/local/share/neximus/crs/current/crs-setup.conf");
+            assert_eq!(rules, "/usr/local/share/neximus/crs/current/rules");
+            let r = modsec_rules_with("shop", &WafSite { modsecurity: WafMode::Log, ..WafSite::default() }, &Platform::generic(f).crs()).unwrap();
+            assert!(r.contains("\nInclude /usr/local/share/neximus/crs/current/crs-setup.conf\n") && r.contains("\nInclude /usr/local/share/neximus/crs/current/rules/*.conf\n"));
+        }
+        assert!(CRS_URL.contains(&format!("v{CRS_VERSION}/coreruleset-{CRS_VERSION}-minimal.tar.gz")));
+        assert_eq!(CRS_SHA256.len(), 64);
+    }
+
+    #[test]
+    fn pear_dir_per_family() {
+        use crate::platform::{Family, PhpSlot, Platform};
+        let deb = Platform::generic(Family::Debian).php();
+        assert_eq!(pear_dir(&deb, Some("8.3")), "/usr/share/php");
+        assert_eq!(pear_dir(&deb, None), "/usr/share/php");
+        let rhel = Platform::generic(Family::Rhel).php();
+        assert_eq!(pear_dir(&rhel, Some("8.3")), "/opt/remi/php83/root/usr/share/pear");
+        assert_eq!(pear_dir(&rhel, Some("7.4")), "/opt/remi/php74/root/usr/share/pear");
+        let arch = Platform::generic(Family::Arch).php_with(vec![PhpSlot { id: "current".into(), version: "8.4".into() }, PhpSlot { id: "legacy".into(), version: "8.2".into() }]);
+        assert_eq!(pear_dir(&arch, Some("8.2")), "/usr/share/pear");
+        // a version that is not one of the slots: still the family's directory
+        assert_eq!(pear_dir(&arch, Some("7.4")), "/usr/share/pear");
+        // the pool on this (generic Debian) host is unchanged
+        let pool = php_pool(&site(WafSite::default()), &Ctx::default());
+        assert!(pool.contains(":/tmp/:/usr/share/php/:/dev/urandom\n"));
     }
 }
 
@@ -1166,14 +1243,14 @@ mod dump {
         for (p, t) in crate::protect::sample_globals() {
             w(&p, &t);
         }
-        w("/etc/nginx/cockpit/http/panel.conf", &panel_config(7843, 7800, &ctx));
+        w("/etc/nginx/neximus/http/panel.conf", &panel_config(7843, 7800, &ctx));
         // the panel on its own domain: HTTP-only (first ACME) and HTTPS + WAF + basic auth + login rate limit
-        w("/etc/nginx/cockpit/http/12-panel-domain.conf", &panel_domain_config("panel.example.com", Some(("/etc/cockpit/ssl/demo/fullchain.pem".into(), "/etc/cockpit/ssl/demo/privkey.pem".into())), true, true, 7800, &ctx));
-        w("/etc/nginx/cockpit/http/13-panel-domain-http.conf", &panel_domain_config("panel2.example.com", None, false, false, 7800, &ctx).replace("limit_req_zone $binary_remote_addr zone=cockpit_panel_login:1m rate=10r/m;", ""));
-        w("/etc/nginx/cockpit/panel.htpasswd", "admin:$apr1$abcdefgh$0123456789abcdefghijk1\n");
+        w("/etc/nginx/neximus/http/12-panel-domain.conf", &panel_domain_config("panel.example.com", Some(("/etc/neximus/ssl/demo/fullchain.pem".into(), "/etc/neximus/ssl/demo/privkey.pem".into())), true, true, 7800, &ctx));
+        w("/etc/nginx/neximus/http/13-panel-domain-http.conf", &panel_domain_config("panel2.example.com", None, false, false, 7800, &ctx).replace("limit_req_zone $binary_remote_addr zone=cockpit_panel_login:1m rate=10r/m;", ""));
+        w("/etc/nginx/neximus/panel.htpasswd", "admin:$apr1$abcdefgh$0123456789abcdefghijk1\n");
         // webmail hosts: HTTP-only (first ACME) and HTTPS + WAF + login rate limit + SSE
         w(WEBMAIL_ZONE_CONF, &webmail_zone_config());
-        w(&webmail_conf_path("webmail.example.com"), &webmail_config("webmail.example.com", Some(("/etc/cockpit/ssl/demo/fullchain.pem".into(), "/etc/cockpit/ssl/demo/privkey.pem".into())), true, 30, &ctx));
+        w(&webmail_conf_path("webmail.example.com"), &webmail_config("webmail.example.com", Some(("/etc/neximus/ssl/demo/fullchain.pem".into(), "/etc/neximus/ssl/demo/privkey.pem".into())), true, 30, &ctx));
         w(&webmail_conf_path("webmail.example.org"), &webmail_config("webmail.example.org", None, false, 30, &ctx));
         let g = crate::security::WafGlobal { blacklist: vec!["5.6.7.0/24".into(), "2001:db8::/32".into()], whitelist: vec!["10.0.0.0/8".into()], ..Default::default() };
         for (p, t) in waf_global_files(&g) {
@@ -1204,7 +1281,7 @@ mod dump {
                 app: None,
             };
             site.check().unwrap();
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", site.name), &site_config(&site, &ctx));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", site.name), &site_config(&site, &ctx));
             for (pp, tt) in crate::protect::sample_files(&site.name, &site.waf.protection) {
                 w(&pp, &tt);
             }
@@ -1228,7 +1305,7 @@ mod dump {
                 streaming: false,
                 read_timeout: None,
             };
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", px.name), &proxy_config(&px, &ctx));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", px.name), &proxy_config(&px, &ctx));
             for (pp, tt) in crate::protect::sample_files(&px.name, &px.waf.protection) {
                 w(&pp, &tt);
             }
@@ -1259,7 +1336,7 @@ mod dump {
                 app: None,
             };
             site.check().unwrap();
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", site.name), &site_config(&site, &ctx));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", site.name), &site_config(&site, &ctx));
             for (pp, tt) in crate::protect::sample_files(&site.name, &site.waf.protection) {
                 w(&pp, &tt);
             }
@@ -1282,7 +1359,7 @@ mod dump {
                 streaming: i == 1,
                 read_timeout: if i == 1 { Some(1800) } else { None },
             };
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", p.name), &proxy_config(&p, &ctx));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", p.name), &proxy_config(&p, &ctx));
             for (pp, tt) in crate::protect::sample_files(&p.name, &p.waf.protection) {
                 w(&pp, &tt);
             }

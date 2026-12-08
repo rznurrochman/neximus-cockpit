@@ -1,6 +1,6 @@
 //! Compose stacks (docs/API.md "Docker" → stacks). A stack is a compose project named like the stack.
 //!
-//! - Panel stacks live in /var/lib/cockpit/stacks/<owner>/<name>/ (compose.yaml + .env), owned by the API user.
+//! - Panel stacks live in /var/lib/neximus/stacks/<owner>/<name>/ (compose.yaml + .env), owned by the API user.
 //! - External stacks (adopted in place, e.g. aaPanel's /www/dk_master/...) keep their folder; the panel never
 //!   deletes it, and only admins edit their files.
 //!
@@ -302,6 +302,15 @@ pub(crate) async fn runnable_file(state: &AppState, row: &StackRow) -> AppResult
     Ok(generated)
 }
 
+/// Security review X1: the bind sources of the file about to run, re-checked by the agent right before
+/// `up`/`start`/`restart` (also for app-store installs and image updates, which go through here).
+pub(crate) async fn recheck_binds(state: &AppState, actor: &str, row: &StackRow, file: &FsPath) -> AppResult<()> {
+    let text = tokio::fs::read_to_string(file).await.unwrap_or_default();
+    let sources = policy::compose_bind_sources(&text, FsPath::new(&row.dir));
+    let owner = if row.external { None } else { Some(row.owner.as_str()) };
+    docker::recheck_binds(state, actor, owner, sources).await
+}
+
 fn action_args(action: &str) -> Option<Vec<&'static str>> {
     Some(match action {
         "up" => vec!["up", "-d", "--remove-orphans"],
@@ -449,7 +458,7 @@ async fn read_text(path: &FsPath) -> AppResult<Option<String>> {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(AppError::bad(format!(
-            "The panel cannot read {} (permission denied). An administrator can give the cockpit user read access on the server.",
+            "The panel cannot read {} (permission denied). An administrator can give the neximus user read access on the server.",
             path.display()
         ))),
         Err(e) => Err(e.into()),
@@ -564,6 +573,9 @@ pub(crate) async fn action(State(state): State<AppState>, user: CurrentUser, hea
         }
     }
     let file = runnable_file(&state, &row).await?;
+    if matches!(act.as_str(), "up" | "start" | "restart") {
+        recheck_binds(&state, &user.username, &row, &file).await?;
+    }
     let job = state.jobs.start(&format!("docker.stack.{act}"), user.id);
     job.log(format!("docker compose -p {} {}", row.name, args.join(" ")));
     audit(&state, Some(&user), &format!("docker.stack.{act}"), &row.name, "", &ip(&headers)).await;
@@ -673,7 +685,7 @@ mod tests {
 
     #[test]
     fn tenant_prepare_blocks_env_tricks() {
-        let dir = PathBuf::from("/var/lib/cockpit/stacks/budi/app");
+        let dir = PathBuf::from("/var/lib/neximus/stacks/budi/app");
         let ctx = policy::ComposeCtx {
             username: "budi",
             stack_dir: &dir,

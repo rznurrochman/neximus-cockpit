@@ -1,0 +1,8 @@
+id	name	displayName	htype	status	webspace_id	parentDomainId	dns_zone_id
+1	example.com	example.com	vrt_hst	0	0	0	1
+2	shop.example.net	shop.example.net	vrt_hst	0	1	0	2
+3	blog.example.com	blog.example.com	vrt_hst	0	1	1	4
+4	static.example.com	static.example.com	vrt_hst	16	1	1	5
+5	forward.example.net	forward.example.net	std_fwd	0	0	0	NULL
+6	other.example.net	other.example.net	vrt_hst	0	0	0	6
+7	mailonly.example.org	mailonly.example.org	none	0	1	0	NULL

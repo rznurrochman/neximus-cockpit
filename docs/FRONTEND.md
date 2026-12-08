@@ -392,7 +392,7 @@ The panel follows mockup B (`docs/mockups/b-command-center.html`), chosen by the
 - **Login security (F4)** — `#lib/webauthn.ts` converts base64url options/credentials for `navigator.credentials`.
   - Login page: second-factor step from `second_factor_required` + `methods` + `login_ticket` (TOTP code and/or passkey),
     passwordless "Sign in with a passkey" when `GET /api/auth/methods` allows it (otherwise the server's reason is shown),
-    `ip_denied` message with the `cockpit admin --allow-ip-reset` hint, `setup_2fa_required` → `/account?setup2fa=1` banner.
+    `ip_denied` message with the `neximus admin --allow-ip-reset` hint, `setup_2fa_required` → `/account?setup2fa=1` banner.
   - Account: Passkeys card (add needs the current password or TOTP code — server re-authentication; rename, delete), Devices
     (forget, "log out all other devices"), Recent sign-ins. A password change / log-out-everywhere reminds that passkeys stay valid.
   - Admin `/security/login` (Security module tab "Login"): policy (2FA none/admins/all, min password length, session hours), IP

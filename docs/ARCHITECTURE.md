@@ -1,7 +1,7 @@
 # Arsitektur Neximus Cockpit
 
-Panel hosting pengganti aaPanel: satu binary web API (`cockpit`, Rust + Axum) yang juga menyajikan SPA SvelteKit,
-dan satu daemon root kecil (`cockpit-agent`) yang menjadi satu-satunya proses yang mengubah sistem.
+Panel hosting pengganti aaPanel: satu binary web API (`neximus`, Rust + Axum) yang juga menyajikan SPA SvelteKit,
+dan satu daemon root kecil (`neximus-agent`) yang menjadi satu-satunya proses yang mengubah sistem.
 
 ## Diagram alur
 
@@ -9,15 +9,15 @@ dan satu daemon root kecil (`cockpit-agent`) yang menjadi satu-satunya proses ya
  Browser (SvelteKit SPA, xterm.js)
     │  HTTPS :7843 (nginx, sertifikat panel)            WebSocket: stats, log, exec, terminal
     ▼
- nginx ──proxy──► cockpit  (user: cockpit, 127.0.0.1:7800)
+ nginx ──proxy──► neximus  (user: neximus, 127.0.0.1:7800)
                     │  • JWT 15 mnt + refresh cookie httpOnly (rotasi), TOTP 2FA
                     │  • RBAC: role + feature flag + kuota per user (user_permissions)
-                    │  • SQLite /var/lib/cockpit/cockpit.db (sqlx, WAL)
-                    │  • rahasia AES-256-GCM (nx1:) dengan /etc/cockpit/secret.key
+                    │  • SQLite /var/lib/neximus/cockpit.db (sqlx, WAL)
+                    │  • rahasia AES-256-GCM (nx1:) dengan /etc/neximus/secret.key
                     │
-                    ├── Unix socket /run/cockpit/agent.sock ──► cockpit-agent (root)
+                    ├── Unix socket /run/neximus/agent.sock ──► neximus-agent (root)
                     │       JSON bertipe (enum Op), dicek ulang, SO_PEERCRED      │
-                    │       FD passing (SCM_RIGHTS) untuk file & PTY               ├─ nginx: /etc/nginx/cockpit/*, nginx -t, reload/rollback
+                    │       FD passing (SCM_RIGHTS) untuk file & PTY               ├─ nginx: /etc/nginx/neximus/*, nginx -t, reload/rollback
                     │                                                              ├─ PHP-FPM pool per situs (user cp-<tenant>)
                     │                                                              ├─ certbot (HTTP-01 / DNS-01 Cloudflare)
                     │                                                              ├─ Pure-FTPd (pure-pw), ufw, systemctl, apt
@@ -25,7 +25,7 @@ dan satu daemon root kecil (`cockpit-agent`) yang menjadi satu-satunya proses ya
                     │                                                              ├─ cron.d, tar backup, MariaDB/Postgres bootstrap
                     │                                                              └─ mail: postfixadmin.db, doveadm
                     ├── /var/run/docker.sock ─► Docker Engine (bollard): container, log, stats, exec, image, volume, network
-                    ├── docker compose (proses) ─► stack di /var/lib/cockpit/stacks/<owner>/<name> atau diadopsi (/www/dk_master)
+                    ├── docker compose (proses) ─► stack di /var/lib/neximus/stacks/<owner>/<name> atau diadopsi (/www/dk_master)
                     ├── MariaDB / PostgreSQL (sqlx, login cockpit_admin) ─► provisioning, SQL console, dump/restore
                     └── HTTPS ─► api.cloudflare.com (token terenkripsi): zone, record A/AAAA/CNAME, proxied
 ```
@@ -47,14 +47,14 @@ dan satu daemon root kecil (`cockpit-agent`) yang menjadi satu-satunya proses ya
     sites/<situs>/<web_root>/       file situs
     logs/<situs>.php-error.log      log PHP (log nginx di /var/log/nginx/cockpit, milik root)
     tmp/  backups/
-/etc/nginx/conf.d/cockpit.conf      include /etc/nginx/cockpit/{http,sites}/*.conf
-/etc/nginx/cockpit/sites/<nama>.conf
+/etc/nginx/conf.d/neximus.conf      include /etc/nginx/neximus/{http,sites}/*.conf
+/etc/nginx/neximus/sites/<nama>.conf
 /etc/php/<v>/fpm/pool.d/cockpit-<situs>.conf   → /run/php/cockpit-<situs>.sock
 /etc/letsencrypt/live/cockpit-<nama>/          sertifikat Let's Encrypt
-/etc/cockpit/ssl/<nama>/                        sertifikat impor
-/etc/cron.d/cockpit-<linux user>
-/var/lib/cockpit/{cockpit.db, backups/, stacks/, acme/}
-/etc/cockpit/{secret.key, db.env, agent.toml}
+/etc/neximus/ssl/<nama>/                        sertifikat impor
+/etc/cron.d/neximus-<linux user>
+/var/lib/neximus/{cockpit.db, backups/, stacks/, acme/}
+/etc/neximus/{secret.key, db.env, agent.toml}
 ```
 
 ## Skema database

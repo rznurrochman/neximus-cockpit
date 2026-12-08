@@ -186,6 +186,55 @@ pub async fn visible_names(state: &AppState, user: &CurrentUser) -> HashSet<Stri
         .collect()
 }
 
+/// Bind sources of an inspected container (Mounts[] of type bind, else HostConfig.Binds).
+pub fn bind_sources(inspect: &Value) -> Vec<String> {
+    let mut out: Vec<String> = inspect["Mounts"]
+        .as_array()
+        .map(|a| a.iter().filter(|m| m["Type"] == "bind").filter_map(|m| m["Source"].as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if out.is_empty() {
+        for b in inspect["HostConfig"]["Binds"].as_array().into_iter().flatten() {
+            if let Some(src) = b.as_str().and_then(|b| b.split(':').next()).filter(|s| s.starts_with('/')) {
+                out.push(src.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// `owner` when that user is not an administrator (whose containers have no bind policy).
+pub async fn tenant_owner(state: &AppState, owner: Option<&str>) -> AppResult<Option<String>> {
+    let Some(o) = owner else { return Ok(None) };
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE username = ?").bind(o).fetch_optional(&state.db).await?;
+    Ok(match role.as_deref() {
+        Some("admin") => None,
+        // a label naming no panel user: no tenant to hold it to (an admin-made container)
+        None => None,
+        Some(_) => Some(o.to_string()),
+    })
+}
+
+/// Security review X1: right before a start/restart/recreate, the agent walks every bind source again without
+/// following symlinks and, for a tenant's container, checks it is still inside the tenant's folders (a tenant can
+/// swap a checked folder for a symlink at any time; Docker follows it at each start). Refuses the start otherwise.
+pub async fn recheck_binds(state: &AppState, actor: &str, owner: Option<&str>, sources: Vec<String>) -> AppResult<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let owner = tenant_owner(state, owner).await?;
+    state
+        .agent
+        .call(actor, cockpit_proto::Op::DockerBindsCheck { owner, sources })
+        .await
+        .map(|_| ())
+        .map_err(|mut e| {
+            if e.status == StatusCode::UNPROCESSABLE_ENTITY {
+                e.message = format!("Not started: {}", e.message);
+            }
+            e
+        })
+}
+
 /// Inspect a container the user has at least `need` on (404 without access, 403 when too low).
 /// Returns (inspect JSON, name, owner, the caller's level).
 pub async fn guard(state: &AppState, user: &CurrentUser, id: &str, need: Level) -> AppResult<(Value, String, Option<String>, Level)> {
@@ -478,6 +527,9 @@ async fn create_container(State(state): State<AppState>, user: CurrentUser, head
     let owner = owner_username(&state, owner_id).await?;
     let tenant = !user.is_admin();
     if tenant {
+        policy::tenant_image(&req.image).map_err(AppError::bad)?;
+    }
+    if tenant {
         let used = visible_names(&state, &user).await.len() as i64;
         user.quota("containers", used, user.perms.max_containers)?;
     }
@@ -567,6 +619,10 @@ async fn create_container(State(state): State<AppState>, user: CurrentUser, head
     if let Some(n) = &network {
         host["NetworkMode"] = json!(n);
     }
+    // security review X2: a tenant's container never gains privileges through setuid binaries
+    if tenant || tenant_owner(&state, Some(&owner)).await?.is_some() {
+        host["SecurityOpt"] = json!([policy::NO_NEW_PRIVILEGES]);
+    }
     let mut labels = serde_json::Map::new();
     labels.insert(OWNER_LABEL.into(), json!(owner));
     let mut body = json!({
@@ -593,6 +649,8 @@ async fn create_container(State(state): State<AppState>, user: CurrentUser, head
         .execute(&state.db)
         .await?;
     if req.start.unwrap_or(true) {
+        let sources: Vec<String> = binds.iter().filter(|b| b.starts_with('/')).filter_map(|b| b.split(':').next().map(String::from)).collect();
+        recheck_binds(&state, &user.username, Some(&owner), sources).await?;
         d.start_container(&created.id, None).await?;
     }
     audit(&state, Some(&user), "docker.container.create", &req.name, &req.image, &ip(&headers)).await;
@@ -609,9 +667,13 @@ async fn inspect_container(State(state): State<AppState>, user: CurrentUser, Pat
 
 pub(crate) async fn container_action(State(state): State<AppState>, user: CurrentUser, headers: HeaderMap, Path((id, action)): Path<(String, String)>) -> AppResult<StatusCode> {
     user.require(Feature::Docker)?;
-    let (v, name, _, _) = guard(&state, &user, &id, act::DOCKER_CONTROL).await?;
+    let (v, name, owner, _) = guard(&state, &user, &id, act::DOCKER_CONTROL).await?;
     let d = docker(&state)?;
     let cid = v["Id"].as_str().unwrap_or(&id).to_string();
+    // a (re)start makes Docker resolve the bind sources again (unpause does not: the mounts stay as they are)
+    if matches!(action.as_str(), "start" | "restart") {
+        recheck_binds(&state, &user.username, owner.as_deref(), bind_sources(&v)).await?;
+    }
     match action.as_str() {
         "start" => {
             d.start_container(&cid, None).await?;
@@ -980,6 +1042,9 @@ async fn pull_image(State(state): State<AppState>, user: CurrentUser, headers: H
     user.require(Feature::Docker)?;
     let image = req.image.trim().to_string();
     valid_image(&image).map_err(AppError::bad)?;
+    if !user.is_admin() {
+        policy::tenant_image(&image).map_err(AppError::bad)?;
+    }
     let d = docker(&state)?.clone();
     let job = state.jobs.start("docker.pull", user.id);
     job.log(format!("Pulling {image}"));

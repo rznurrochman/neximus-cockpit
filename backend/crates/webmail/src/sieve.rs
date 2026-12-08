@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Stored in every mailbox's Sieve storage: data, so it keeps the name it had before the OS-level rename to neximus.
 pub const SCRIPT_NAME: &str = "cockpit-webmail";
 const DATA_PREFIX: &str = "# cockpit-webmail-data: ";
 

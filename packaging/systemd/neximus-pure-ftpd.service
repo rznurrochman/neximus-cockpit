@@ -1,0 +1,23 @@
+# Pure-FTPd in a container (hosts without a distribution package: Arch). Logical service name `pure-ftpd`.
+# Installed by scripts/lib/ftp-container.sh (install.sh, or the agent's FTP install) together with the image
+# neximus/pure-ftpd:current, built locally from packaging/pure-ftpd/Dockerfile. The container uses the host's network
+# (passive ports 39000-40000, real client addresses, ufw), /etc/pure-ftpd read-only, /var/www/users and the TLS
+# certificate /etc/neximus/ssl/pure-ftpd.pem; it logs to the host journal through /dev/log (_COMM=pure-ftpd).
+[Unit]
+Description=Neximus Cockpit: Pure-FTPd FTP server (container)
+Documentation=file:///usr/local/share/doc/neximus/PLATFORMS.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/docker rm -f neximus-pure-ftpd
+ExecStart=/usr/bin/bash /usr/local/share/neximus/pure-ftpd/ftp-container.sh run
+ExecStop=/usr/bin/docker stop -t 10 neximus-pure-ftpd
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=multi-user.target

@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn templates_pass_the_tenant_policy() {
-        let dir = PathBuf::from("/var/lib/cockpit/stacks/budi/x");
+        let dir = PathBuf::from("/var/lib/neximus/stacks/budi/x");
         for app in STACK_APPS {
             let extra: Vec<u16> = app.ports.iter().enumerate().map(|(i, _)| 21000 + i as u16).collect();
             let (env, vars) = stack_env(app, 20001, &extra, "app.example.com", || "s3cretS3cretS3cret".into());

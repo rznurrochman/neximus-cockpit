@@ -12,6 +12,7 @@
 	import Modal from '#lib/components/Modal.svelte';
 	import Empty from '#lib/components/Empty.svelte';
 	import CodeEditor from '#lib/components/CodeEditor.svelte';
+	import ContextMenu, { type MenuItem } from '#lib/components/ContextMenu.svelte';
 	import {
 		Folder,
 		File as FileIcon,
@@ -32,7 +33,11 @@
 		TextCursorInput,
 		TriangleAlert,
 		CircleStop,
-		Lock
+		Lock,
+		FolderOpen,
+		PackageOpen,
+		FolderInput,
+		ClipboardCopy
 	} from '@lucide/svelte';
 
 	let {
@@ -59,6 +64,7 @@
 	let uploading = $state<number | null>(null);
 	let dragging = $state(false);
 	let fileInput: HTMLInputElement | undefined = $state();
+	let menu: ContextMenu | undefined = $state();
 
 	const mount = $derived<CMount | null>(dir?.mount ?? null);
 	const roMount = $derived(mount?.rw === false);
@@ -313,6 +319,85 @@
 
 	const fmtMode = (m: string | number) => (typeof m === 'number' ? (m & 0o7777).toString(8).padStart(4, '0') : m);
 	const isArchive = (n: string) => /\.(tar|tgz|gz|zip|zst|bz2|xz|7z)$/i.test(n);
+	// what the server can unpack (proto/src/archive.rs)
+	const canExtract = (n: string) => /\.(zip|7z|tar|tgz|tar\.gz|tar\.bz2|tar\.xz|tar\.zst)$/i.test(n);
+
+	// ---- extract (the agent copies the archive out, checks and unpacks it on the host, copies the files back)
+	let extracting = $state(false);
+	async function extract(f: CFile, here = false) {
+		const archive = join(path, f.name);
+		const dest = here ? path : (await dialogs.prompt({ title: t('Extract {name}', { name: f.name }), label: t('Into folder (path in the container)'), value: path, confirm: t('Extract') }))?.trim();
+		if (!dest) return;
+		const n = normalize(dest);
+		if (!n) return;
+		extracting = true;
+		try {
+			toasts.push('info', t('Extracting…'));
+			const r = await api.cfiles.extract(id, archive, n);
+			toasts.ok(t('Extracted {n} file(s) into {path}', { n: r.files, path: r.dest }));
+			if (n === path) load();
+			else go(n);
+		} catch (e) {
+			toasts.error(e);
+		} finally {
+			extracting = false;
+		}
+	}
+	async function copyPath(p: string) {
+		try {
+			await navigator.clipboard.writeText(p);
+			toasts.ok(t('Path copied'));
+		} catch {
+			toasts.push('error', t('The browser did not allow copying'));
+		}
+	}
+
+	// right-click / long-press on a row
+	function rowMenu(f: CFile, sel: CFile[], at: { x: number; y: number }) {
+		let items: MenuItem[];
+		if (sel.length > 1) {
+			items = [
+				{ label: t('Download'), icon: Download, run: () => sel.forEach(download) },
+				'separator',
+				{ label: t('Delete {n} items', { n: sel.length }), icon: Trash2, danger: true, disabled: !structural, run: () => remove(sel) }
+			];
+		} else {
+			const p = join(path, f.name);
+			items = [
+				f.type === 'dir' ? { label: t('Open'), icon: FolderOpen, run: () => go(p) } : 'separator',
+				...(f.type === 'link' && f.link_target ? [{ label: t('Open link target'), icon: FolderOpen, run: () => go(f.link_target!.startsWith('/') ? f.link_target! : join(path, f.link_target!)) }] : []),
+				...(f.type === 'file' ? [{ label: write ? t('Edit') : t('View'), icon: Pencil, disabled: f.size > MAX_EDIT, run: () => edit(f) }] : []),
+				{ label: f.type === 'dir' ? t('Download as .tar.gz') : t('Download'), icon: Download, run: () => download(f) },
+				...(f.type === 'file' && canExtract(f.name)
+					? [
+							'separator' as const,
+							{ label: t('Extract here'), icon: PackageOpen, disabled: !write || extracting, run: () => extract(f, true) },
+							{ label: t('Extract to…'), icon: FolderInput, disabled: !write || extracting, run: () => extract(f) }
+						]
+					: []),
+				'separator',
+				{ label: t('Rename / move'), icon: TextCursorInput, disabled: !structural, run: () => rename(f) },
+				{ label: t('Copy path'), icon: ClipboardCopy, run: () => copyPath(p) },
+				'separator',
+				{ label: t('Delete'), icon: Trash2, danger: true, disabled: !structural, run: () => remove([f]) }
+			];
+		}
+		menu?.show(at.x, at.y, items);
+	}
+	// right-click outside the rows (folder bar, path field area, empty list)
+	function folderMenu(ev: MouseEvent) {
+		if ((ev.target as HTMLElement).closest('tbody tr, input, textarea, select, .ctxmenu')) return;
+		ev.preventDefault();
+		menu?.show(ev.clientX, ev.clientY, [
+			{ label: t('New folder'), icon: FolderPlus, disabled: !write, run: mkdir },
+			{ label: t('New file'), icon: FilePlus, disabled: !write, run: newFile },
+			{ label: t('Upload'), icon: Upload, disabled: !write, run: () => fileInput?.click() },
+			'separator',
+			...(path !== '/' ? [{ label: t('Parent folder'), icon: ArrowUp, run: () => go(parent(path)) }] : []),
+			{ label: t('Refresh'), icon: RefreshCw, run: load },
+			{ label: t('Copy path'), icon: ClipboardCopy, run: () => copyPath(path) }
+		]);
+	}
 	function iconFor(f: CFile) {
 		if (f.type === 'dir') return Folder;
 		if (f.type === 'link') return FileSymlink;
@@ -342,6 +427,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
 	class="relative rounded-lg border border-zinc-200 dark:border-zinc-800 {dragging ? 'ring-2 ring-accent-500' : ''}"
+	oncontextmenu={folderMenu}
 	ondragover={(e) => { if (write) { e.preventDefault(); dragging = true; } }}
 	ondragleave={() => (dragging = false)}
 	ondrop={drop}
@@ -416,6 +502,7 @@
 				search={(f) => [f.name, f.link_target]}
 				placeholder={t('Filter this folder')}
 				loadingRows={8}
+				oncontextrow={rowMenu}
 				bare
 			>
 				{#snippet empty()}<Empty icon={Folder} title={t('Empty folder')} text={write ? t('Drop files here or use Upload.') : ''} />{/snippet}
@@ -438,6 +525,7 @@
 					<td class="cell-actions text-right whitespace-nowrap">
 						{#if f.type === 'file'}
 							<button class="btn btn-ghost btn-icon btn-sm" title={f.size > MAX_EDIT ? t('Larger than 2 MB: download only') : write ? t('Edit') : t('View')} disabled={f.size > MAX_EDIT} onclick={() => edit(f)}><Pencil size={13} /></button>
+							{#if canExtract(f.name)}<button class="btn btn-ghost btn-icon btn-sm" title={write ? t('Extract') : denied} disabled={!write || extracting} onclick={() => extract(f)}><PackageOpen size={13} /></button>{/if}
 						{/if}
 						<button class="btn btn-ghost btn-icon btn-sm" title={f.type === 'dir' ? t('Download as .tar.gz') : t('Download')} onclick={() => download(f)}><Download size={13} /></button>
 						<button class="btn btn-ghost btn-icon btn-sm" title={structural ? t('Rename / move') : structuralHint} disabled={!structural} onclick={() => rename(f)}><TextCursorInput size={13} /></button>
@@ -451,6 +539,8 @@
 		<div class="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg bg-accent-500/10 text-sm font-medium text-accent-600">{t('Drop to upload to {path}', { path })}</div>
 	{/if}
 </div>
+
+<ContextMenu bind:this={menu} />
 
 <Modal bind:open={editOpen} title={editPath} size="full" onclose={closeEdit}>
 	<div class="mb-2 flex flex-wrap items-center gap-2 text-xs">

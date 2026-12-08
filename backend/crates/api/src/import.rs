@@ -1,14 +1,14 @@
-//! aaPanel inventory import: `cockpit import --file inventory.json --owner <user>` (run as the cockpit user by
+//! aaPanel inventory import: `neximus import --file inventory.json --owner <user>` (run as the neximus user by
 //! scripts/migrate-aapanel.sh). Registers what the inventory describes in the panel database and writes the
 //! nginx / PHP-FPM / FTP / cron files through the agent.
 //!
 //! The script copies the data first (site files to /var/www/users/<owner>/sites/<slug>/, certificate PEMs to
-//! /var/lib/cockpit/migration/certs/<name>/); this module only reads those copies.
+//! /var/lib/neximus/migration/certs/<name>/); this module only reads those copies.
 //!
 //! Environment:
 //! - `COCKPIT_IMPORT_SECRETS`: JSON file with database passwords and FTP hashes (0600, removed by the script after
 //!   the cutover). Without it, database users get no stored password and FTP accounts are skipped.
-//! - `COCKPIT_IMPORT_CERTS`: folder of the copied certificates (default /var/lib/cockpit/migration/certs).
+//! - `COCKPIT_IMPORT_CERTS`: folder of the copied certificates (default /var/lib/neximus/migration/certs).
 //! - `COCKPIT_IMPORT_NO_APPLY=1`: register only, do not write nginx/PHP files (before the cutover, while aaPanel's
 //!   nginx still runs and the distro nginx is not installed yet). Running the import again without it applies
 //!   every imported site and proxy; rows that exist already are kept (idempotent).
@@ -44,6 +44,19 @@ pub struct Inventory {
 pub struct Source {
     pub hostname: String,
     pub aapanel_version: Option<String>,
+    /// the panel the inventory comes from: aapanel (default), 1panel, cpanel, plesk
+    pub panel: Option<String>,
+}
+
+/// Values of the `source` column for imported rows.
+pub const SOURCES: &[&str] = &["aapanel", "1panel", "cpanel", "plesk"];
+
+impl Inventory {
+    /// `source` of the rows this import creates (aaPanel when the inventory does not say).
+    pub fn source_label(&self) -> anyhow::Result<&'static str> {
+        let p = self.source.panel.as_deref().unwrap_or("aapanel");
+        SOURCES.iter().copied().find(|s| *s == p).ok_or_else(|| anyhow::anyhow!("Unknown source panel \"{p}\" (expected one of {}).", SOURCES.join(", ")))
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -149,6 +162,28 @@ pub struct InvStack {
 pub struct InvMail {
     pub installed: bool,
     pub domains: Vec<InvMailDomain>,
+    /// mailboxes to create on THIS server's mail system (cPanel/Plesk migrations; empty for aaPanel in-place, where
+    /// postfix/dovecot keep their own database). New ones get a random password, reported in `mail_passwords`.
+    pub mailboxes: Vec<InvMailbox>,
+    pub aliases: Vec<InvAlias>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct InvMailbox {
+    pub address: String,
+    pub full_name: String,
+    /// 0 = no quota
+    pub quota_mb: u64,
+    pub active: bool,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct InvAlias {
+    pub address: String,
+    pub goto: Vec<String>,
+    pub active: bool,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -183,6 +218,9 @@ pub struct FtpSecret {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
+    /// passwords of the mailboxes this run created (the script moves them to a root-only file)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mail_passwords: BTreeMap<String, String>,
     pub dry_run: bool,
     pub owner: String,
     pub applied: bool,
@@ -332,7 +370,7 @@ struct Owner {
 
 pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -> anyhow::Result<Report> {
     let no_apply = std::env::var("COCKPIT_IMPORT_NO_APPLY").is_ok_and(|v| v == "1");
-    let certs_dir = PathBuf::from(std::env::var("COCKPIT_IMPORT_CERTS").unwrap_or_else(|_| "/var/lib/cockpit/migration/certs".into()));
+    let certs_dir = PathBuf::from(std::env::var("COCKPIT_IMPORT_CERTS").unwrap_or_else(|_| "/var/lib/neximus/migration/certs".into()));
     let secrets: Secrets = match std::env::var("COCKPIT_IMPORT_SECRETS") {
         Ok(p) if !p.is_empty() => serde_json::from_str(&std::fs::read_to_string(&p)?)?,
         _ => Secrets::default(),
@@ -341,10 +379,11 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
     if inv.version != 1 {
         anyhow::bail!("Unknown inventory version {} (expected 1).", inv.version);
     }
+    let src = inv.source_label()?;
 
     let row: Option<(i64, String, bool)> = sqlx::query_as("SELECT id, username, linux_ready FROM users WHERE username = ?").bind(owner).fetch_optional(&state.db).await?;
     let Some((id, username, linux_ready)) = row else {
-        anyhow::bail!("The panel user \"{owner}\" does not exist: create it first (cockpit admin --username {owner}).");
+        anyhow::bail!("The panel user \"{owner}\" does not exist: create it first (neximus admin --username {owner}).");
     };
     let o = Owner { id, username, linux_ready };
     let actor = format!("import:{}", o.username);
@@ -447,11 +486,11 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
             if let Some(cid) = cert_id.filter(|id| *id > 0 && !dry_run) {
                 let table = if taken_site.is_some() { "websites" } else { "proxy_hosts" };
                 let sql = if table == "websites" {
-                    "UPDATE websites SET cert_id = ?, updated_at = ? WHERE name = ? AND source = 'aapanel' AND cert_id IS NULL"
+                    "UPDATE websites SET cert_id = ?, updated_at = ? WHERE name = ? AND source = ? AND cert_id IS NULL"
                 } else {
-                    "UPDATE proxy_hosts SET cert_id = ?, updated_at = ? WHERE name = ? AND source = 'aapanel' AND cert_id IS NULL"
+                    "UPDATE proxy_hosts SET cert_id = ?, updated_at = ? WHERE name = ? AND source = ? AND cert_id IS NULL"
                 };
-                if sqlx::query(sql).bind(cid).bind(now()).bind(&slug).execute(&state.db).await?.rows_affected() > 0 {
+                if sqlx::query(sql).bind(cid).bind(now()).bind(&slug).bind(src).execute(&state.db).await?.rows_affected() > 0 {
                     detail = "certificate attached";
                 }
             }
@@ -478,7 +517,7 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
             }
             sqlx::query(
                 "INSERT INTO proxy_hosts (owner_id, name, domains, target_kind, scheme, upstream_host, upstream_port, websocket, block_exploits, cert_id, force_https, http2, hsts, client_max_body_mb, enabled, streaming, read_timeout, source, created_at, updated_at)
-                 VALUES (?, ?, ?, 'port', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'aapanel', ?, ?)",
+                 VALUES (?, ?, ?, 'port', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(o.id)
             .bind(&slug)
@@ -495,6 +534,7 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
             .bind(s.enabled)
             .bind(p.streaming)
             .bind(p.read_timeout.map(|v| v as i64))
+            .bind(src)
             .bind(t)
             .bind(t)
             .execute(&state.db)
@@ -518,7 +558,7 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
             let rewrite = if cockpit_proto::rewrite::check(&s.rewrite).is_ok() { s.rewrite.clone() } else { String::new() };
             sqlx::query(
                 "INSERT INTO websites (owner_id, name, kind, domains, web_root, php_version, preset, php_settings, cert_id, force_https, http2, hsts, rewrite, client_max_body_mb, enabled, source, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aapanel', ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(o.id)
             .bind(&slug)
@@ -535,6 +575,7 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
             .bind(rewrite)
             .bind(s.client_max_body_mb.map(|v| v as i64))
             .bind(s.enabled)
+            .bind(src)
             .bind(t)
             .bind(t)
             .execute(&state.db)
@@ -568,11 +609,12 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
                 continue;
             }
             None => {
-                let id = sqlx::query("INSERT INTO databases (owner_id, engine, name, note, source, created_at) VALUES (?, ?, ?, ?, 'aapanel', ?)")
+                let id = sqlx::query("INSERT INTO databases (owner_id, engine, name, note, source, created_at) VALUES (?, ?, ?, ?, ?, ?)")
                     .bind(o.id)
                     .bind(engine)
                     .bind(&d.name)
                     .bind(if d.note.is_empty() { None } else { Some(d.note.clone()) })
+                    .bind(src)
                     .bind(now())
                     .execute(&state.db)
                     .await?
@@ -741,15 +783,119 @@ pub async fn run(state: &AppState, owner: &str, inv: Inventory, dry_run: bool) -
                 r.add("mail_domain", &m.domain, "created", "");
             }
         }
+        if !inv.mail.mailboxes.is_empty() || !inv.mail.aliases.is_empty() {
+            import_mail(state, &actor, &inv.mail, dry_run, &mut r).await?;
+        }
+        if !dry_run {
+            crate::routes::mail::sync_sender_policy(state).await;
+        }
     }
 
     // 9. write nginx + PHP-FPM files for everything imported from aaPanel
     if !dry_run && !no_apply {
-        apply_all(state, &o, &actor, &mut r).await?;
+        apply_all(state, &o, &actor, src, &mut r).await?;
     } else if no_apply && !dry_run {
         r.warn("COCKPIT_IMPORT_NO_APPLY=1: nothing was written to nginx/PHP-FPM; run the import again at the cutover");
     }
     Ok(r)
+}
+
+/// cPanel/Plesk mail on this server's postfix/dovecot: domains, mailboxes (new random password each, existing ones
+/// keep theirs) and forwarders. The messages themselves are copied by the migration script.
+async fn import_mail(state: &AppState, actor: &str, mail: &InvMail, dry_run: bool, r: &mut Report) -> anyhow::Result<()> {
+    let overview = match state.agent.call(actor, Op::MailOverview).await {
+        Ok(v) => v,
+        Err(e) => {
+            r.warn(format!("mail not imported: {}", e.message));
+            return Ok(());
+        }
+    };
+    if overview["installed"] != serde_json::json!(true) {
+        r.warn("mail not imported: this server has no mail system (install it with: install.sh --with-mail)".to_string());
+        return Ok(());
+    }
+    let list = |k: &str, f: &str| -> std::collections::HashSet<String> {
+        overview[k].as_array().into_iter().flatten().filter_map(|x| x[f].as_str().map(str::to_ascii_lowercase)).collect()
+    };
+    let (have_domains, have_boxes, have_aliases) = (list("domains", "domain"), list("mailboxes", "address"), list("aliases", "address"));
+    for m in &mail.domains {
+        let d = m.domain.to_ascii_lowercase();
+        if validate::domain(&d).is_err() || have_domains.contains(&d) {
+            continue;
+        }
+        if dry_run {
+            r.add("mail_server_domain", &d, "would-create", "");
+            continue;
+        }
+        match state.agent.call(actor, Op::MailDomainUpsert { domain: d.clone(), active: true, mailbox_quota_mb: 5120, quota_mb: 0 }).await {
+            Ok(_) => r.add("mail_server_domain", &d, "created", ""),
+            Err(e) => r.add("mail_server_domain", &d, "error", e.message),
+        }
+    }
+    for b in &mail.mailboxes {
+        let addr = b.address.to_ascii_lowercase();
+        if validate::email(&addr).is_err() {
+            r.add("mailbox", &addr, "skipped", "address not supported");
+            continue;
+        }
+        if have_boxes.contains(&addr) {
+            r.add("mailbox", &addr, "exists", "keeps its password");
+            continue;
+        }
+        if dry_run {
+            r.add("mailbox", &addr, "would-create", "new password");
+            continue;
+        }
+        let pw = new_mail_password();
+        let op = Op::MailboxUpsert { address: addr.clone(), password: Some(pw.clone()), full_name: b.full_name.clone(), quota_mb: b.quota_mb, active: b.active };
+        if let Err(e) = op.check() {
+            r.add("mailbox", &addr, "skipped", e);
+            continue;
+        }
+        match state.agent.call(actor, op).await {
+            Ok(_) => {
+                r.mail_passwords.insert(addr.clone(), pw);
+                r.add("mailbox", &addr, "created", "new password");
+            }
+            Err(e) => r.add("mailbox", &addr, "error", e.message),
+        }
+    }
+    for a in &mail.aliases {
+        let addr = a.address.to_ascii_lowercase();
+        if have_aliases.contains(&addr) {
+            r.add("mail_alias", &addr, "exists", "");
+            continue;
+        }
+        let op = Op::MailAliasUpsert { address: addr.clone(), goto: a.goto.clone(), active: a.active };
+        if let Err(e) = op.check() {
+            r.add("mail_alias", &addr, "skipped", e);
+            continue;
+        }
+        if dry_run {
+            r.add("mail_alias", &addr, "would-create", a.goto.join(", "));
+            continue;
+        }
+        match state.agent.call(actor, op).await {
+            Ok(_) => r.add("mail_alias", &addr, "created", a.goto.join(", ")),
+            Err(e) => r.add("mail_alias", &addr, "error", e.message),
+        }
+    }
+    Ok(())
+}
+
+/// 16 characters without look-alikes, from the OS random source.
+pub fn new_mail_password() -> String {
+    const SET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+    let mut out = String::with_capacity(16);
+    while out.len() < 16 {
+        for b in crate::crypto::random_bytes(32) {
+            // rejection sampling: every character equally likely
+            if (b as usize) < 256 - 256 % SET.len() && out.len() < 16 {
+                out.push(SET[b as usize % SET.len()] as char);
+            }
+        }
+    }
+    out
 }
 
 fn preset_label(p: Preset) -> String {
@@ -773,9 +919,10 @@ struct IdName {
     name: String,
 }
 
-async fn apply_all(state: &AppState, o: &Owner, actor: &str, r: &mut Report) -> anyhow::Result<()> {
-    let sites: Vec<IdName> = sqlx::query_as("SELECT id, name FROM websites WHERE owner_id = ? AND source = 'aapanel' ORDER BY id")
+async fn apply_all(state: &AppState, o: &Owner, actor: &str, src: &str, r: &mut Report) -> anyhow::Result<()> {
+    let sites: Vec<IdName> = sqlx::query_as("SELECT id, name FROM websites WHERE owner_id = ? AND source = ? ORDER BY id")
     .bind(o.id)
+    .bind(src)
     .fetch_all(&state.db)
     .await?;
     for s in sites {
@@ -785,8 +932,9 @@ async fn apply_all(state: &AppState, o: &Owner, actor: &str, r: &mut Report) -> 
             Err(e) => r.add("site", &s.name, "error", e.message),
         }
     }
-    let proxies: Vec<IdName> = sqlx::query_as("SELECT id, name FROM proxy_hosts WHERE owner_id = ? AND source = 'aapanel' ORDER BY id")
+    let proxies: Vec<IdName> = sqlx::query_as("SELECT id, name FROM proxy_hosts WHERE owner_id = ? AND source = ? ORDER BY id")
     .bind(o.id)
+    .bind(src)
     .fetch_all(&state.db)
     .await?;
     for p in proxies {
@@ -842,6 +990,25 @@ mod tests {
         assert_eq!(i.stacks[0].name, "acme-erp");
         assert!(i.cron[0].aapanel_internal);
         assert!(i.mail.installed);
+    }
+
+    #[test]
+    fn source_panels_and_mail_lists() {
+        assert_eq!(inv().source_label().unwrap(), "aapanel");
+        let mut j: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        j["source"]["panel"] = "cpanel".into();
+        j["mail"]["mailboxes"] = serde_json::json!([{"address": "info@example.com", "full_name": "Info", "quota_mb": 1024, "active": true}]);
+        j["mail"]["aliases"] = serde_json::json!([{"address": "sales@example.com", "goto": ["info@example.com"], "active": true}]);
+        let i: Inventory = serde_json::from_value(j.clone()).unwrap();
+        assert_eq!(i.source_label().unwrap(), "cpanel");
+        assert_eq!(i.mail.mailboxes[0].quota_mb, 1024);
+        assert_eq!(i.mail.aliases[0].goto, vec!["info@example.com"]);
+        j["source"]["panel"] = "directadmin".into();
+        assert!(serde_json::from_value::<Inventory>(j).unwrap().source_label().is_err());
+        let a = new_mail_password();
+        assert_eq!(a.len(), 16);
+        assert_ne!(a, new_mail_password());
+        assert!(!a.contains(['0', 'O', 'l', '1', 'I']));
     }
 
     #[test]

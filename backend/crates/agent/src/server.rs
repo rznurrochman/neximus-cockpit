@@ -1,4 +1,4 @@
-//! The Unix socket: SO_PEERCRED check (root or the `cockpit` user), one request per connection, log frames while
+//! The Unix socket: SO_PEERCRED check (root or the `neximus` user), one request per connection, log frames while
 //! the op runs, then the Done frame — carrying a file descriptor (SCM_RIGHTS) for FsOpen and TerminalOpen.
 use crate::dispatch::{self, Answer};
 use crate::log::Log;
@@ -11,6 +11,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interes
 use tokio::net::{UnixListener, UnixStream};
 
 pub async fn serve() -> anyhow::Result<()> {
+    // installed PHP slots (Arch: php/php-legacy versions are only known after a probe) and the repository's offer,
+    // so the first PhpVersions answer and every php-fpm unit lookup are right from the start
+    crate::web::php_installed();
+    crate::php::spawn_repo_refresh();
+    // a runtime service mask left behind by a package transaction that crashed (RHEL/Arch hold mechanism)
+    crate::pkg::release_stale_masks();
     // COCKPIT_AGENT_SOCKET: another socket path (development and tests; systemd never sets it)
     let sock_path = std::env::var("COCKPIT_AGENT_SOCKET").unwrap_or_else(|_| paths::AGENT_SOCKET.to_string());
     let sock = Path::new(&sock_path);
@@ -29,7 +35,7 @@ pub async fn serve() -> anyhow::Result<()> {
     if root {
         std::os::unix::fs::chown(sock, Some(0), Some(api_gid))?;
     }
-    tracing::info!("cockpit-agent {} listening on {}", env!("CARGO_PKG_VERSION"), sock.display());
+    tracing::info!("neximus-agent {} listening on {}", env!("CARGO_PKG_VERSION"), sock.display());
     if root {
         // phase 12: nginx proves to the API that a request came through it (see web::proxy_secret_upgrade)
         tokio::spawn(async {
@@ -55,7 +61,7 @@ pub async fn serve() -> anyhow::Result<()> {
     }
 }
 
-/// root, the `cockpit` user, or the agent's own uid (an agent started by a normal user for tests can do nothing
+/// root, the `neximus` user, or the agent's own uid (an agent started by a normal user for tests can do nothing
 /// that user could not already do).
 fn allowed(uid: u32) -> bool {
     uid == 0 || uid == unsafe { libc::geteuid() } || sys::user(paths::API_USER).is_some_and(|u| u.uid == uid)
@@ -179,7 +185,7 @@ async fn send_with_fd(stream: &mut UnixStream, data: &[u8], fd: RawFd) -> std::i
     Ok(())
 }
 
-/// `cockpit-agent op '<json>'`: the same handling, frames printed on stdout.
+/// `neximus-agent op '<json>'`: the same handling, frames printed on stdout.
 pub async fn run_local(json: &str) -> i32 {
     let op: cockpit_proto::Op = match serde_json::from_str(json) {
         Ok(o) => o,

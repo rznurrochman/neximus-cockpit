@@ -48,6 +48,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/docker/containers/{id}/files/upload", post(upload).layer(DefaultBodyLimit::max((MAX_UPLOAD + 16 * 1024 * 1024) as usize)))
         .route("/api/docker/containers/{id}/files/mkdir", post(mkdir))
         .route("/api/docker/containers/{id}/files/rename", post(rename))
+        .route("/api/docker/containers/{id}/files/extract", post(extract))
         .route("/api/docker/containers/{id}/files/download", get(download))
 }
 
@@ -592,6 +593,43 @@ async fn rename(State(state): State<AppState>, user: CurrentUser, headers: Heade
     }
     audit(&state, Some(&user), "container.file_rename", &c.name, &format!("{from} → {to}"), &ip(&headers)).await;
     Ok(Json(json!({"path": to, "mount": mount_info(&c, &to)})))
+}
+
+#[derive(Deserialize)]
+struct ExtractBody {
+    path: String,
+    dest: String,
+}
+
+/// Unpack a .zip / .7z / .tar* of the container into one of its folders. The agent copies the archive out, checks it,
+/// unpacks it on the host and copies the files back (owned like the destination folder): works running or stopped and
+/// needs no unzip/7z in the image.
+async fn extract(State(state): State<AppState>, user: CurrentUser, headers: HeaderMap, Path(id): Path<String>, Json(b): Json<ExtractBody>) -> AppResult<Json<Value>> {
+    let c = ctx(&state, &user, &id, act::DOCKER_FILES_WRITE).await?;
+    let archive = cpath(&b.path)?;
+    let dest = cpath(&b.dest)?;
+    refuse_protected(&dest)?;
+    ensure_writable(&c, &dest)?;
+    if cockpit_proto::archive::kind(&archive).is_none() {
+        return Err(AppError::bad(format!("Supported archives: {}", cockpit_proto::archive::SUPPORTED)));
+    }
+    let (archive_real, ast) = resolve(&c, &archive).await?;
+    let Some(ast) = ast.filter(|s| s.kind == EntryType::File) else {
+        return Err(AppError::not_found(format!("{archive}: file not found.")));
+    };
+    // security review M1: the size Docker reports, before anything is copied to the host (a sparse file can be huge)
+    let max = cockpit_proto::archive::CONTAINER_EXTRACT_MAX_ARCHIVE;
+    if ast.size > max {
+        return Err(AppError::bad(format!("{archive} is larger than {} GB: not extracted.", max >> 30)));
+    }
+    let (dest_real, dst) = resolve(&c, &dest).await?;
+    if dst.map(|s| s.kind) != Some(EntryType::Dir) {
+        return Err(AppError::not_found(format!("{dest}: folder not found.")));
+    }
+    let (uid, gid) = first_header(&c, &dest_real).await?.map(|h| (h.uid, h.gid)).unwrap_or((0, 0));
+    let v = state.agent.call(&user.username, Op::ContainerExtract { container: c.cid.clone(), archive: archive_real, dest: dest_real, uid, gid }).await?;
+    audit(&state, Some(&user), "container.file_extract", &c.name, &format!("{archive} → {dest}"), &ip(&headers)).await;
+    Ok(Json(json!({"dest": dest, "files": v["files"], "bytes": v["bytes"], "mount": mount_info(&c, &dest)})))
 }
 
 #[derive(Deserialize)]

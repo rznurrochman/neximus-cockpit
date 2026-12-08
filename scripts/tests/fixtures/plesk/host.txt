@@ -1,0 +1,20 @@
+@@NX hostname
+plesk.example.com
+@@NX ips
+203.0.113.10 10.0.0.5 2001:db8::10 
+@@NX os
+NAME="AlmaLinux"
+VERSION_ID="9.4"
+ID="almalinux"
+PRETTY_NAME="AlmaLinux 9.4 (Seafoam Ocelot)"
+@@NX version
+18.0.76 CentOS 9 1800251010.10
+@@NX psa_conf
+# Plesk paths
+HTTPD_VHOSTS_D /var/www/vhosts
+PLESK_MAILNAMES_D /var/qmail/mailnames
+@@NX php_handlers
+[{"id": "fpm", "displayname": "8.1.27 by OS vendor", "fullVersion": "8.1.27", "type": "fpm"}, {"id": "plesk-php83-fpm", "fullVersion": "8.3.14", "type": "fpm"}]
+@@NX vendor_php
+PHP 8.1.27 (cli) (built: Jan  1 2026 00:00:00) (NTS gcc x86_64)
+@@NX end

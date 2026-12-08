@@ -94,6 +94,20 @@ impl Run {
         }
         self
     }
+    /// PR_SET_NO_NEW_PRIVS in the child (security review X2): setuid/setgid bits and file capabilities of
+    /// whatever it runs grant nothing (a tenant's cron job, a tenant command).
+    pub fn no_new_privs(mut self) -> Self {
+        // SAFETY: prctl is async-signal-safe
+        unsafe {
+            self.cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self
+    }
     pub fn cwd(mut self, dir: impl AsRef<std::path::Path>) -> Self {
         self.cmd.current_dir(dir);
         self

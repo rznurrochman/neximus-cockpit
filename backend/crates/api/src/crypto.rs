@@ -1,5 +1,5 @@
 //! Secrets at rest (from NeximusAgentCoder src/secrets.rs): "nx1:" + base64(iv 12 | tag 16 | ciphertext),
-//! AES-256-GCM, key = 32 random bytes in /etc/cockpit/secret.key (owned by the cockpit user, 0600).
+//! AES-256-GCM, key = 32 random bytes in /etc/neximus/secret.key (owned by the neximus user, 0600).
 //! Also password hashing (argon2id) and random tokens.
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};

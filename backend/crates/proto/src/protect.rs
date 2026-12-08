@@ -12,18 +12,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub const GLOBAL_FILE: &str = "/etc/nginx/cockpit/http/07-protect.conf";
-pub const GEO_DIR: &str = "/etc/nginx/cockpit/geo";
-pub const GEO_V4: &str = "/etc/nginx/cockpit/geo/country-v4.conf";
-pub const GEO_V6: &str = "/etc/nginx/cockpit/geo/country-v6.conf";
-pub const GEO_SELF: &str = "/etc/nginx/cockpit/geo/self.conf";
-pub const GEO_SEARCH: &str = "/etc/nginx/cockpit/geo/search-ips.conf";
-pub const HTPASSWD_DIR: &str = "/etc/nginx/cockpit/htpasswd";
+pub const GLOBAL_FILE: &str = "/etc/nginx/neximus/http/07-protect.conf";
+pub const GEO_DIR: &str = "/etc/nginx/neximus/geo";
+pub const GEO_V4: &str = "/etc/nginx/neximus/geo/country-v4.conf";
+pub const GEO_V6: &str = "/etc/nginx/neximus/geo/country-v6.conf";
+pub const GEO_SELF: &str = "/etc/nginx/neximus/geo/self.conf";
+pub const GEO_SEARCH: &str = "/etc/nginx/neximus/geo/search-ips.conf";
+pub const HTPASSWD_DIR: &str = "/etc/nginx/neximus/htpasswd";
 /// Downloaded data (DB-IP Lite, crawler ranges, state).
-pub const DATA_DIR: &str = "/var/lib/cockpit/geo";
-pub const DBIP_FILE: &str = "/var/lib/cockpit/geo/dbip-country-lite.csv.gz";
-pub const META_FILE: &str = "/var/lib/cockpit/geo/meta.json";
-pub const SITES_STATE: &str = "/var/lib/cockpit/geo/site-countries.json";
+pub const DATA_DIR: &str = "/var/lib/neximus/geo";
+pub const DBIP_FILE: &str = "/var/lib/neximus/geo/dbip-country-lite.csv.gz";
+pub const META_FILE: &str = "/var/lib/neximus/geo/meta.json";
+pub const SITES_STATE: &str = "/var/lib/neximus/geo/site-countries.json";
 pub const ATTRIBUTION: &str = "IP Geolocation by DB-IP";
 pub const ATTRIBUTION_URL: &str = "https://db-ip.com";
 pub const LOG_FORMAT: &str = "cockpit_access";
@@ -884,7 +884,7 @@ mod tests {
         let a = f.find("^/admin/secret(?:/|$)").unwrap();
         let b = f.find("^/admin(?:/|$)").unwrap();
         assert!(a < b);
-        assert!(f.contains("/etc/nginx/cockpit/htpasswd/my-shop/1;"));
+        assert!(f.contains("/etc/nginx/neximus/htpasswd/my-shop/1;"));
         let l = server_lines("my-shop", &p, false);
         assert!(l.contains(&"if ($cockpit_block_my_shop) { return 403; }".to_string()));
         assert!(l.contains(&"limit_req_status 429;".to_string()));
@@ -892,7 +892,7 @@ mod tests {
         assert!(l.contains(&"auth_basic $cockpit_auth_my_shop;".to_string()));
         assert!(!server_lines("my-shop", &p, true).contains(&"limit_req_status 429;".to_string()));
         let h = htpasswd_files("my-shop", &p);
-        assert_eq!(h[0], ("/etc/nginx/cockpit/htpasswd/my-shop/0".into(), "bob:$6$abc$def\n".into()));
+        assert_eq!(h[0], ("/etc/nginx/neximus/htpasswd/my-shop/0".into(), "bob:$6$abc$def\n".into()));
         // block mode
         p.countries.mode = CountryMode::Block;
         assert!(site_file("s", &p).unwrap().contains("\"~^0:.:.:.:.:(?:ID|SG)$\" 1;"));
@@ -1203,7 +1203,7 @@ mod tests {
                 app: None,
             };
             site.check().unwrap();
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", site.name), &site_config(&site, &ctx));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", site.name), &site_config(&site, &ctx));
             if let Some(z) = crate::render::waf_zone_file(&site.name, &waf) {
                 w(&crate::render::waf_zone_path(&site.name), &z);
             }
@@ -1227,7 +1227,7 @@ mod tests {
                 streaming: false,
                 read_timeout: None,
             };
-            w(&format!("/etc/nginx/cockpit/sites/{}.conf", px.name), &proxy_config(&px, &ctx));
+            w(&format!("/etc/nginx/neximus/sites/{}.conf", px.name), &proxy_config(&px, &ctx));
             if let Some(z) = crate::render::waf_zone_file(&px.name, &waf) {
                 w(&crate::render::waf_zone_path(&px.name), &z);
             }

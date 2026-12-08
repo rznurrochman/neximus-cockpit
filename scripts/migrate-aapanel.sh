@@ -3,6 +3,9 @@
 #
 #   migrate-aapanel.sh [--in-place | --from root@old-host] [options] COMMAND
 #
+# In-place runs on Debian/Ubuntu only (aaPanel's own services are swapped for the distro packages). With --from, this
+# (new) server may be any supported system (Debian/Ubuntu, Rocky/Alma/RHEL 8-10, CentOS Stream 9/10, Arch).
+#
 # Commands (run them in this order; every one accepts --dry-run):
 #   inventory          read aaPanel (database, every nginx vhost, certs, DBs, FTP, cron, docker, mail, DNS)
 #   plan               print what will happen, with warnings
@@ -28,7 +31,7 @@
 #   --in-place             migrate this server (default)
 #   --from USER@HOST       pull from another aaPanel server over SSH (this server is the new one)
 #   --owner NAME           panel user that owns everything imported (default: andi)
-#   --state-dir DIR        default /var/lib/cockpit/migration
+#   --state-dir DIR        default /var/lib/neximus/migration
 #   --panel-port PORT      default 7843
 #   --cf-token-file FILE   Cloudflare API token (dns-to-cloudflare, certs with DNS-01)
 #   --cf-config-id N       Cockpit Cloudflare config used for wildcard certificates (certs)
@@ -42,14 +45,18 @@
 set -Eeuo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-COCKPIT_LOG=${COCKPIT_LOG:-/var/log/cockpit-migration.log}
+COCKPIT_LOG=${COCKPIT_LOG:-/var/log/neximus-migration.log}
 # shellcheck source=lib/common.sh
 . "$HERE/lib/common.sh"
+# the platform helpers (migrate_platform, migrate_web_group, migrate_relabel, mdb_init...); every other function of the
+# shared library is defined again below, as this script always had it
+# shellcheck source=lib/migrate-lib.sh
+. "$HERE/lib/migrate-lib.sh"
 
 MODE=in-place
 FROM=""
 OWNER=andi
-STATE=/var/lib/cockpit/migration
+STATE=/var/lib/neximus/migration
 PANEL_PORT=7843
 CF_TOKEN_FILE=""
 CF_CONFIG_ID=""
@@ -78,13 +85,13 @@ while [ $# -gt 0 ]; do
         --purge) PURGE=1 ;;
         --yes|-y) ASSUME_YES=1 ;;
         --dry-run) DRY_RUN=1 ;;
-        -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,47p' "$0"; exit 0 ;;
         -*) die "Unknown option $1 (see --help)" ;;
         *) [ -z "$CMD" ] && CMD=$1 || die "One command at a time ($CMD, $1)" ;;
     esac
     shift
 done
-[ -n "$CMD" ] || { sed -n '2,44p' "$0"; exit 1; }
+[ -n "$CMD" ] || { sed -n '2,47p' "$0"; exit 1; }
 [[ "$OWNER" =~ ^[a-z][a-z0-9_]{2,30}$ ]] || die "Bad --owner $OWNER"
 [ "$MODE" = remote ] && [ -z "$FROM" ] && die "--from needs USER@HOST"
 
@@ -99,6 +106,11 @@ SITES_DIR="/var/www/users/$OWNER/sites"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15)
 
 export DRY_RUN ASSUME_YES COCKPIT_LOG
+
+# the platform of this server; the in-place migration swaps aaPanel's services for Debian/Ubuntu packages
+SCRIPT=$0
+migrate_platform
+if [ "$MODE" = in-place ] && [ "$CMD" != status ]; then refuse_in_place_off_debian aaPanel; fi
 
 # ------------------------------------------------------------------ helpers
 
@@ -190,15 +202,16 @@ restore_databases() {
     local dir=$1 f
     info "Restoring databases into the distro MariaDB"
     [ "$DRY_RUN" = 1 ] && return 0
+    mdb_init
     for f in "$dir"/*.sql.zst; do
         [ -e "$f" ] || continue
         info "restore $(basename "$f" .sql.zst)"
-        zstd -dc "$f" | mariadb --default-character-set=utf8mb4 || { warn "restore of $f failed"; return 1; }
+        zstd -dc "$f" | "${MDB[@]}" --default-character-set=utf8mb4 || { warn "restore of $f failed"; return 1; }
     done
     if [ -s "$dir/users.sql" ]; then
         # users first may not exist yet in the new server: CREATE USER IF NOT EXISTS keeps re-runs working
-        sed -E 's/^CREATE USER /CREATE USER IF NOT EXISTS /' "$dir/users.sql" | mariadb || { warn "restore of users failed"; return 1; }
-        mariadb -e 'FLUSH PRIVILEGES'
+        sed -E 's/^CREATE USER /CREATE USER IF NOT EXISTS /' "$dir/users.sql" | "${MDB[@]}" || { warn "restore of users failed"; return 1; }
+        "${MDB[@]}" -e 'FLUSH PRIVILEGES'
     fi
     ok "databases restored"
 }
@@ -263,23 +276,27 @@ source_ip() {
 }
 
 cockpit_cli() {
-    # cockpit CLI as the cockpit user, with the panel's settings
+    # the panel CLI (neximus) as the neximus user, with the panel's settings
     local envs=()
-    [ -f /etc/cockpit/cockpit.env ] && mapfile -t envs < <(grep -E '^[A-Z_]+=' /etc/cockpit/cockpit.env)
-    runuser -u cockpit -- env "${envs[@]}" "$@"
+    [ -f /etc/neximus/cockpit.env ] && mapfile -t envs < <(grep -E '^[A-Z_]+=' /etc/neximus/cockpit.env)
+    runuser -u neximus -- env "${envs[@]}" "$@"
 }
 
 notify() {
-    # Telegram through the panel (best effort: nothing happens when Telegram is not configured or cockpit is missing)
+    # Telegram through the panel (best effort: nothing happens when Telegram is not configured or the panel is missing)
     [ "$DRY_RUN" = 1 ] && { info "(dry-run) would notify: $1"; return 0; }
-    [ -x /usr/local/bin/cockpit ] || return 0
-    timeout 30 cockpit_cli /usr/local/bin/cockpit notify --event migration "[$(hostname)] $1" >/dev/null 2>&1 || true
+    [ -x /usr/local/bin/neximus ] || return 0
+    # timeout runs a program, not a shell function: the neximus user's environment is passed explicitly
+    local envs=()
+    [ -f /etc/neximus/cockpit.env ] && mapfile -t envs < <(grep -E '^[A-Z_]+=' /etc/neximus/cockpit.env)
+    timeout 30 runuser -u neximus -- env "${envs[@]}" /usr/local/bin/neximus notify --event migration "[$(hostname)] $1" >/dev/null 2>&1 || true
 }
 
 # ------------------------------------------------------------------ inventory / plan
 
 cmd_inventory() {
     need_root
+    migrate_tools
     run install -d -m 700 "$STATE"
     info "Reading aaPanel ($MODE${FROM:+ $FROM}) — read-only"
     [ "$DRY_RUN" = 1 ] && return 0
@@ -301,7 +318,7 @@ EOF
     shred -u "$tmp" 2>/dev/null || rm -f "$tmp"
     chmod 600 "$SECRETS"
     chmod 640 "$INV"
-    getent group cockpit >/dev/null && chgrp cockpit "$INV" && chmod 750 "$STATE" && chgrp cockpit "$STATE"
+    getent group neximus >/dev/null && chgrp neximus "$INV" && chmod 750 "$STATE" && chgrp neximus "$STATE"
     ok "inventory: $INV  (secrets apart in $SECRETS, root only)"
     mark inventory
     cmd_plan
@@ -328,12 +345,13 @@ cmd_prepare() {
     run "$HERE/install.sh" "${install_args[@]}"
 
     info "Linux user of $OWNER"
-    run /usr/local/bin/cockpit-agent op "{\"op\":\"tenant_create\",\"username\":\"$OWNER\"}" || warn "tenant_create answered an error (it may exist already)"
+    run /usr/local/bin/neximus-agent op "{\"op\":\"tenant_create\",\"username\":\"$OWNER\"}" || warn "tenant_create answered an error (it may exist already)"
     id "$TENANT_USER" >/dev/null 2>&1 || [ "$DRY_RUN" = 1 ] || die "Linux user $TENANT_USER missing"
 
     info "Copying site files to $SITES_DIR"
-    [ -d "$SITES_DIR" ] || run install -d -m 2750 -o "$TENANT_USER" -g www-data "$SITES_DIR"
-    local slug kind base dest
+    local slug kind base dest wg
+    wg=$(migrate_web_group)
+    [ -d "$SITES_DIR" ] || run install -d -m 2750 -o "$TENANT_USER" -g "$wg" "$SITES_DIR"
     while IFS=$'\t' read -r slug kind base; do
         dest="$SITES_DIR/$slug"
         info "$base -> $dest"
@@ -343,9 +361,10 @@ cmd_prepare() {
         else
             run rsync -a --delete --exclude=.user.ini "$base/" "$dest/"
         fi
-        run chown -R "$TENANT_USER:www-data" "$dest"
+        run chown -R "$TENANT_USER:$wg" "$dest"
         run chmod 2750 "$dest"
     done < <(site_rows)
+    migrate_relabel "$SITES_DIR"
 
     info "Copying certificates to $CERTS"
     run install -d -m 700 "$CERTS"
@@ -361,7 +380,7 @@ cmd_prepare() {
         fi
         run chmod 600 "$CERTS/$c/fullchain.pem" "$CERTS/$c/privkey.pem"
     done < <(cert_names)
-    run chown -R cockpit:cockpit "$CERTS"
+    run chown -R neximus:neximus "$CERTS"
 
     info "Rehearsal dumps of the databases (the cutover dumps again)"
     dump_databases "$DUMPS.rehearsal"
@@ -376,7 +395,7 @@ cmd_prepare() {
 # ------------------------------------------------------------------ import
 
 write_import_secrets() {
-    # only what the import needs, readable by the cockpit user; removed after the cutover
+    # only what the import needs, readable by the neximus user; removed after the cutover
     [ "$DRY_RUN" = 1 ] && return 0
     python3 - "$SECRETS" "$IMPORT_SECRETS" <<'EOF'
 import json, os, sys
@@ -384,7 +403,7 @@ s = json.load(open(sys.argv[1]))
 os.umask(0o077)
 json.dump({"databases": s.get("databases", {}), "ftp": s.get("ftp", {})}, open(sys.argv[2], "w"))
 EOF
-    chown cockpit:cockpit "$IMPORT_SECRETS"
+    chown neximus:neximus "$IMPORT_SECRETS"
 }
 
 run_import() {
@@ -392,13 +411,13 @@ run_import() {
     local report=$1 no_apply=$2 args=(--file "$INV" --owner "$OWNER")
     [ "$DRY_RUN" = 1 ] && args+=(--dry-run)
     write_import_secrets
-    info "cockpit import (apply nginx/PHP: $([ "$no_apply" = 1 ] && echo no || echo yes))"
+    info "neximus import (apply nginx/PHP: $([ "$no_apply" = 1 ] && echo no || echo yes))"
     if [ "$DRY_RUN" = 1 ]; then
-        printf '  $ cockpit import %s\n' "${args[*]}"
+        printf '  $ neximus import %s\n' "${args[*]}"
         return 0
     fi
     cockpit_cli COCKPIT_IMPORT_SECRETS="$IMPORT_SECRETS" COCKPIT_IMPORT_CERTS="$CERTS" COCKPIT_IMPORT_NO_APPLY="$no_apply" \
-        /usr/local/bin/cockpit import "${args[@]}" >"$report" || { cat "$report"; warn "import failed"; return 1; }
+        /usr/local/bin/neximus import "${args[@]}" >"$report" || { cat "$report"; warn "import failed"; return 1; }
     python3 - "$report" <<'EOF'
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -555,14 +574,16 @@ PY
 
 final_sync() {
     info "Final sync of site files (changes since prepare)"
-    local slug kind base dest
+    local slug kind base dest wg
+    wg=$(migrate_web_group)
     while IFS=$'\t' read -r slug kind base; do
         dest="$SITES_DIR/$slug"
         [ -d "$base" ] || continue
         run rsync -a --delete --exclude=.user.ini "$base/" "$dest/"
         rewrite_paths "$base" "$dest"
-        run chown -R "$TENANT_USER:www-data" "$dest"
+        run chown -R "$TENANT_USER:$wg" "$dest"
     done < <(site_rows)
+    migrate_relabel "$SITES_DIR"
 }
 
 cmd_cutover() {
@@ -571,7 +592,7 @@ cmd_cutover() {
     [ -z "$(done_at cutover)" ] || die "The cutover was done at $(done_at cutover). To redo it: $0 rollback first."
     if [ "$MODE" = remote ]; then cutover_remote; return; fi
 
-    systemctl is-active --quiet cockpit-agent || [ "$DRY_RUN" = 1 ] || die "cockpit-agent is not running"
+    systemctl is-active --quiet neximus-agent || [ "$DRY_RUN" = 1 ] || die "neximus-agent is not running"
     confirm "Switch web hosting from aaPanel to Cockpit now? Websites are down for a few minutes (mail and Docker apps keep running)." || die "Stopped."
     local t0 rc=0
     t0=$(date +%s)
@@ -607,7 +628,7 @@ cmd_cutover() {
     restore_databases "$DUMPS"
 
     info "Writing nginx and PHP-FPM files for every site"
-    run /usr/local/bin/cockpit-agent bootstrap
+    run /usr/local/bin/neximus-agent bootstrap
     run_import "$STATE/import-apply-report.json" 0
     local v
     for v in /etc/php/*/fpm; do
@@ -632,7 +653,7 @@ cmd_cutover() {
         fi
         warn "Some domains got worse (--no-auto-rollback): check them, or run: $0 rollback"
     fi
-    run systemctl restart cockpit
+    run systemctl restart neximus-panel
     [ "$DRY_RUN" = 1 ] || { shred -u "$IMPORT_SECRETS" 2>/dev/null || rm -f "$IMPORT_SECRETS"; }
     mark cutover
     notify "Cutover selesai dalam $(( $(date +%s) - t0 )) detik. Semua website kini dilayani Cockpit."
@@ -684,12 +705,14 @@ cmd_rollback() {
 
 cutover_remote() {
     confirm "Final sync from $FROM and start serving here?" || die "Stopped."
-    local slug kind base
+    local slug kind base wg
+    wg=$(migrate_web_group)
     info "Final file sync"
     while IFS=$'\t' read -r slug kind base; do
         run rsync -a --delete --exclude=.user.ini -e "${SSH[*]}" "$FROM:$base/" "$SITES_DIR/$slug/"
-        run chown -R "$TENANT_USER:www-data" "$SITES_DIR/$slug"
+        run chown -R "$TENANT_USER:$wg" "$SITES_DIR/$slug"
     done < <(site_rows)
+    migrate_relabel "$SITES_DIR"
     info "Final database dumps from $FROM"
     dump_databases "$DUMPS"
     restore_databases "$DUMPS"
@@ -700,7 +723,7 @@ cutover_remote() {
         health_compare "$STATE/baseline.tsv" "$STATE/after.tsv" || warn "Some domains answer differently here than on $FROM."
     fi
     mark cutover
-    ok "This server serves every site. Now point the DNS records at $(curl -4 -fsS --max-time 5 https://api.ipify.org || hostname -I | awk '{print $1}')."
+    ok "This server serves every site. Now point the DNS records at $(curl -4 -fsS --max-time 5 https://api.ipify.org || primary_ip)."
 }
 
 # ------------------------------------------------------------------ certificates
@@ -720,7 +743,7 @@ api_login() {
     echo
     COCKPIT_TOKEN=$(python3 -c 'import json,sys; print(json.dumps({"username": sys.argv[1], "password": sys.stdin.read().rstrip("\n")}))' "$OWNER" <<<"$pw" |
         curl -fsS -H 'Content-Type: application/json' -d @- "$API/api/auth/login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])') ||
-        die "Login to the Cockpit API failed (is cockpit running? 2FA accounts: set COCKPIT_TOKEN)"
+        die "Login to the Cockpit API failed (is neximus-panel running? 2FA accounts: set COCKPIT_TOKEN)"
 }
 
 api() {
@@ -815,7 +838,7 @@ EOF
             sleep 3
             status=$(api GET "/api/jobs/$job" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
         done
-        if [ "$status" != done ]; then
+        if [ "$status" != "done" ]; then
             warn "issuing failed: $(api GET "/api/jobs/$job" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("error"))')"
             failed=$((failed + 1))
             continue
@@ -865,6 +888,8 @@ cmd_dns_to_cloudflare() {
 
 cmd_disable_pdns() {
     need_root; need_inventory
+    # PowerDNS runs on the aaPanel server: stopping it is an in-place step (Debian/Ubuntu)
+    [ "${COCKPIT_FAMILY:-debian}" = debian ] || die "disable-pdns stops PowerDNS on the aaPanel server itself: run 'systemctl disable --now pdns' there once the registrars point at Cloudflare."
     local z ns bad=0
     for z in $(dns_zones); do
         ns=$(dig +short NS "$z" @1.1.1.1; dig +short NS "$z" @8.8.8.8)
@@ -906,6 +931,13 @@ ufw_added() { ufw show added 2>/dev/null | sed -n 's/^ufw allow \([^ ]*\)$/\1/p'
 
 cmd_firewall() {
     need_root
+    if [ "${COCKPIT_FIREWALL:-ufw}" = firewalld ]; then
+        # only the remote mode gets here (in-place is Debian/Ubuntu only): this server never had aaPanel's ufw rules,
+        # and Cockpit's installer opened what it serves in firewalld
+        ok "The firewall here is firewalld, set up by Cockpit's installer (Firewall menu in the panel): no aaPanel rules to clean."
+        mark firewall
+        return 0
+    fi
     have ufw || die "ufw is not installed."
     local ssh_p keep close=() open=() r added
     ssh_p=$(sshd_ports | tr '\n' ' ')
@@ -936,12 +968,12 @@ cmd_firewall() {
 
     # safety net: the current rules come back in 5 minutes unless the change is confirmed
     local snap
-    snap=/var/backups/cockpit-ufw-$(date +%Y%m%d-%H%M%S)
+    snap=/var/backups/neximus-ufw-$(date +%Y%m%d-%H%M%S)
     run install -d -m 700 "$snap"
     run cp -a /etc/ufw "$snap/ufw"
-    run_quiet systemctl stop cockpit-ufw-revert.timer || true
-    run_quiet systemctl reset-failed cockpit-ufw-revert.service cockpit-ufw-revert.timer || true
-    run systemd-run --on-active=300 --unit=cockpit-ufw-revert /bin/sh -c "cp -a '$snap/ufw/.' /etc/ufw/ && ufw reload" || true
+    run_quiet systemctl stop neximus-ufw-revert.timer || true
+    run_quiet systemctl reset-failed neximus-ufw-revert.service neximus-ufw-revert.timer || true
+    run systemd-run --on-active=300 --unit=neximus-ufw-revert /bin/sh -c "cp -a '$snap/ufw/.' /etc/ufw/ && ufw reload" || true
 
     for r in "${open[@]}"; do run ufw allow "$r" || warn "could not open $r"; done
     for r in "${close[@]}"; do run ufw delete allow "$r" || warn "could not close $r"; done
@@ -954,7 +986,7 @@ cmd_firewall() {
     fi
     if [ "$healthy" = 1 ] && { [ "$ASSUME_YES" = 1 ] || confirm "Open a NEW SSH session to this server now. Does it work (keep the new rules)?"; }; then
         # unattended runs (--yes) keep the rules when every SSH port is still allowed
-        run systemctl stop cockpit-ufw-revert.timer || true
+        run systemctl stop neximus-ufw-revert.timer || true
         ok "firewall cleaned (old rules saved in $snap)"
         notify "Firewall dibersihkan: ditutup ${close[*]:-tidak ada}; dibuka ${open[*]:-tidak ada}."
         mark firewall
@@ -967,7 +999,7 @@ cmd_firewall() {
 
 # ------------------------------------------------------------------ unattended cutover (01:00 WIB)
 
-SCHED_UNIT=cockpit-cutover
+SCHED_UNIT=neximus-cutover
 
 # the options a phase needs, to run this script again for each phase
 phase_args() {
@@ -995,8 +1027,8 @@ cmd_schedule_cutover() {
     [ -n "$(done_at import)" ] || [ "$DRY_RUN" = 1 ] || die "Run import first."
     [ -z "$(done_at cutover)" ] || die "The cutover was already done at $(done_at cutover)."
     if [ "$DRY_RUN" != 1 ]; then
-        systemctl is-active --quiet cockpit-agent || die "cockpit-agent is not running"
-        systemctl is-active --quiet cockpit || die "cockpit (the panel API) is not running"
+        systemctl is-active --quiet neximus-agent || die "neximus-agent is not running"
+        systemctl is-active --quiet neximus-panel || die "neximus-panel (the panel API) is not running"
         [ -n "$API_TOKEN_FILE" ] || die "--api-token-file FILE: a Cockpit API token (Account > API tokens) for the certs phase"
         [ "$(stat -c %a "$API_TOKEN_FILE")" = 600 ] || [ "$(stat -c %a "$API_TOKEN_FILE")" = 400 ] || die "chmod 600 $API_TOKEN_FILE first"
         api_login
@@ -1078,7 +1110,7 @@ referenced_by() {
     local dir=$1
     grep -rlsF -- "$dir" /etc/systemd/system /lib/systemd/system /run/systemd/system /etc/crontab /etc/cron.d \
         /var/spool/cron/crontabs /etc/postfix /etc/dovecot /etc/rspamd /etc/nginx /etc/php /etc/mysql /etc/fail2ban \
-        /etc/pure-ftpd /etc/cockpit /etc/init.d 2>/dev/null | grep -v '\.bak$' || true
+        /etc/pure-ftpd /etc/neximus /etc/init.d 2>/dev/null | grep -v '\.bak$' || true
 }
 
 # the old MySQL data and the panel itself, only when nothing uses them any more
@@ -1145,7 +1177,7 @@ cmd_remove_aapanel() {
 
     info "aaPanel firewall service (ufw keeps the rules; a revert timer brings it back in 5 minutes unless confirmed)"
     if unit_exists BT-FirewallServices.service; then
-        run systemd-run --on-active=300 --unit=cockpit-fw-revert systemctl start BT-FirewallServices.service || true
+        run systemd-run --on-active=300 --unit=neximus-fw-revert systemctl start BT-FirewallServices.service || true
         run systemctl disable --now BT-FirewallServices.service || true
         if [ "$DRY_RUN" != 1 ]; then
             ufw status | grep -q '^Status: active' || warn "ufw is not active!"
@@ -1153,7 +1185,7 @@ cmd_remove_aapanel() {
             iptables -S INPUT | grep -q ufw-before-input || warn "INPUT has no ufw chain!"
         fi
         if confirm "Open a NEW SSH session to this server now. Does it work (cancel the revert timer)?"; then
-            run systemctl stop cockpit-fw-revert.timer || true
+            run systemctl stop neximus-fw-revert.timer || true
             [ -f /etc/systemd/system/BT-FirewallServices.service ] && run mv /etc/systemd/system/BT-FirewallServices.service "$backup/"
             ok "firewall service removed"
         else

@@ -1,5 +1,5 @@
 <script lang="ts">
-	// The whole php.ini (FPM or CLI) as text. The backend tests it (php-fpm -t / php) and restores the previous
+	// The whole php.ini (FPM or CLI; one shared file on RHEL/Remi and Arch) as text. The backend tests it (php-fpm -t / php) and restores the previous
 	// file when PHP refuses it; its error text is shown here.
 	import { t } from '#lib/i18n.svelte.ts';
 	import { api } from '#lib/api.ts';
@@ -10,7 +10,7 @@
 	import { Save, RefreshCw } from '@lucide/svelte';
 	import type { PhpFlavor } from '#lib/types.ts';
 
-	let { version, flavor = 'fpm' }: { version: string; flavor?: PhpFlavor } = $props();
+	let { version, flavor = 'fpm', sharedCli = false }: { version: string; flavor?: PhpFlavor; sharedCli?: boolean } = $props();
 
 	let sapi = $state<'fpm' | 'cli'>('fpm');
 	let path = $state('');
@@ -38,7 +38,13 @@
 
 	async function save() {
 		if (content === null) return;
-		if (!(await dialogs.confirm({ title: t('Save {path}?', { path }), body: flavor === 'lsphp' ? t('LSPHP {v} is tested and OpenLiteSpeed restarted gracefully; on error the previous file is restored.', { v: version }) : t('PHP {v} ({sapi}) is tested and reloaded; on error the previous file is restored.', { v: version, sapi: sapi.toUpperCase() }), confirm: t('Save') }))) return;
+		const body =
+			flavor === 'lsphp'
+				? t('LSPHP {v} is tested and OpenLiteSpeed restarted gracefully; on error the previous file is restored.', { v: version })
+				: sharedCli
+					? t('PHP {v} (FPM and CLI) is tested and reloaded; on error the previous file is restored.', { v: version })
+					: t('PHP {v} ({sapi}) is tested and reloaded; on error the previous file is restored.', { v: version, sapi: sapi.toUpperCase() });
+		if (!(await dialogs.confirm({ title: t('Save {path}?', { path }), body, confirm: t('Save') }))) return;
 		busy = true;
 		error = '';
 		try {
@@ -57,6 +63,8 @@
 	<div class="flex flex-wrap items-center justify-between gap-2">
 		{#if flavor === 'lsphp'}
 			<span class="pill pill-violet w-fit">LSPHP · litespeed/php.ini</span>
+		{:else if sharedCli}
+			<span class="pill pill-zinc w-fit">{t('FPM + CLI')}</span>
 		{:else}
 			<div class="mtabs w-fit">
 				<button class="mtab {sapi === 'fpm' ? 'mtab-active' : ''}" onclick={() => (sapi = 'fpm')}>FPM</button>

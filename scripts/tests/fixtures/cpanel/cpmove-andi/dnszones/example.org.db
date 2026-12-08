@@ -1,0 +1,5 @@
+$TTL 14400
+example.org.	86400	IN	SOA	ns1.example.net. hostmaster.example.org. 2024010101 3600 1800 1209600 86400
+example.org.	IN	NS	ns1.example.net.
+example.org.	IN	A	203.0.113.10
+example.org.	IN	MX	1 aspmx.l.google.example.

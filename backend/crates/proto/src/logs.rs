@@ -1,5 +1,6 @@
 //! Logs system (phase 11): the fixed source whitelist, the entry shape, filters, timestamp and level heuristics.
 //! Shared by the agent (reads journal/files as root) and the API (containers, audit, merging, alerts).
+use crate::platform::{self, Family, Feature, FirewallKind, PhpLayout, Platform};
 use crate::validate::V;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -171,7 +172,33 @@ impl Matcher {
 
 // ---------------------------------------------------------------- the source whitelist
 
-/// Journal sources: name → units. `kernel` = the kernel ring (`journalctl -k`).
+/// What a journal source reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalSel {
+    /// the kernel ring (`journalctl -k`)
+    Kernel,
+    /// the whole journal (the journal side of `file:syslog` where the family writes no such file)
+    All,
+    /// `-u <unit>` each (globs allowed)
+    Units(Vec<String>),
+    /// journal field matches, any of them (`journalctl A + B`): syslog facilities, an identifier
+    Any(Vec<String>),
+}
+
+impl JournalSel {
+    /// Units whose presence makes the source available (empty: always available).
+    pub fn units(&self) -> Vec<String> {
+        match self {
+            JournalSel::Units(u) => u.clone(),
+            JournalSel::Any(m) => m.iter().filter_map(|x| x.strip_prefix("_SYSTEMD_UNIT=")).map(str::to_string).collect(),
+            JournalSel::Kernel | JournalSel::All => vec![],
+        }
+    }
+}
+
+/// Journal sources, as named and mapped on Debian/Ubuntu (the list before the port): name → units. Other families
+/// map every unit that is a logical service name (`ssh.service`, `cron.service`, `redis-server.service`,
+/// `ufw.service`, `apache2.service`, `pure-ftpd.service`) through `Platform::unit` (`journal_sel_on`).
 const JOURNAL: &[(&str, &[&str])] = &[
     ("nginx", &["nginx.service"]),
     ("mariadb", &["mariadb.service", "mysql.service"]),
@@ -184,9 +211,9 @@ const JOURNAL: &[(&str, &[&str])] = &[
     ("containerd", &["containerd.service"]),
     ("pure-ftpd", &["pure-ftpd.service", "pure-ftpd-mysql.service"]),
     ("fail2ban", &["fail2ban.service"]),
-    ("cockpit", &["cockpit.service"]),
-    ("cockpit-agent", &["cockpit-agent.service"]),
-    ("cockpit-webmail", &["cockpit-webmail.service"]),
+    ("neximus-panel", &["neximus-panel.service"]),
+    ("neximus-agent", &["neximus-agent.service"]),
+    ("neximus-webmail", &["neximus-webmail.service"]),
     ("cron", &["cron.service"]),
     ("ssh", &["ssh.service", "sshd.service"]),
     ("apache2", &["apache2.service"]),
@@ -195,47 +222,212 @@ const JOURNAL: &[(&str, &[&str])] = &[
     ("kernel", &[]),
 ];
 
-/// The fixed journal names, then one `php<v>-fpm` per supported PHP version.
+/// The listed name of a fixed journal source on a platform; None = not offered there. The firewall source is named
+/// after the firewall (`ufw` / `firewalld`); OpenLiteSpeed is not offered on Arch.
+fn listed_name(p: &Platform, name: &'static str) -> Option<&'static str> {
+    match name {
+        "ufw" if p.firewall() == FirewallKind::Firewalld => Some("firewalld"),
+        "lshttpd" if !p.supports(Feature::Openlitespeed) => None,
+        n => Some(n),
+    }
+}
+
+/// The fixed journal names of this host, then one `php<v>-fpm` per PHP version it offers.
 pub fn journal_names() -> Vec<String> {
-    let mut v: Vec<String> = JOURNAL.iter().map(|(n, _)| n.to_string()).collect();
-    v.extend(crate::php::PHP_VERSIONS.iter().map(|x| format!("php{x}-fpm")));
+    let p = platform::host();
+    journal_names_on(p, &p.php())
+}
+
+/// `journal_names` of a platform. Debian: the fixed list, then every supported PHP version (as before the port; the
+/// agent greys out those without a unit). RHEL/Arch: the PHP builds installed on the host (`host_php()` slots; Arch
+/// units php-fpm / php-fpm-legacy, Remi php<XY>-php-fpm), or what the platform offers while they are not known yet.
+pub fn journal_names_on(p: &Platform, php: &PhpLayout) -> Vec<String> {
+    let mut v: Vec<String> = JOURNAL.iter().filter_map(|(n, _)| listed_name(p, n)).map(str::to_string).collect();
+    let versions: Vec<String> = match p.family {
+        Family::Debian => crate::php::PHP_VERSIONS.iter().map(|x| x.to_string()).collect(),
+        _ if !php.slots.is_empty() => {
+            let mut x: Vec<String> = php.slots.iter().map(|s| s.version.clone()).filter(|v| php.resolve(v).is_some()).collect();
+            x.sort_by_key(|v| v.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>());
+            x.dedup();
+            x
+        }
+        _ => php.offered_versions(),
+    };
+    v.extend(versions.iter().map(|x| format!("php{x}-fpm")));
     v
 }
 
-/// Units of a journal source (empty = the kernel), None = not in the whitelist.
+/// Units of a journal source on this host (empty = not a unit source: the kernel, field matches), None = not in the
+/// whitelist. Kept for callers that only validate a name; readers use `journal_sel`.
 pub fn journal_units(name: &str) -> Option<Vec<String>> {
-    if let Some((_, u)) = JOURNAL.iter().find(|(n, _)| *n == name) {
-        return Some(u.iter().map(|s| s.to_string()).collect());
+    journal_sel(name).map(|s| match s {
+        JournalSel::Units(u) => u,
+        _ => vec![],
+    })
+}
+
+/// What a journal source reads on this host; None = not in the whitelist.
+pub fn journal_sel(name: &str) -> Option<JournalSel> {
+    let p = platform::host();
+    journal_sel_on(p, &p.php(), name)
+}
+
+pub fn journal_sel_on(p: &Platform, php: &PhpLayout, name: &str) -> Option<JournalSel> {
+    // the panel's own sources as release 0.1 named them (saved log alerts may still use these ids)
+    let name = match name {
+        "cockpit" => "neximus-panel",
+        "cockpit-agent" => "neximus-agent",
+        "cockpit-webmail" => "neximus-webmail",
+        // the firewall under any of its names, outside Debian (Debian keeps exactly its old whitelist)
+        "firewall" | "firewalld" if p.family != Family::Debian => "ufw",
+        n => n,
+    };
+    if name == "kernel" {
+        return Some(JournalSel::Kernel);
+    }
+    if let Some((n, units)) = JOURNAL.iter().find(|(n, _)| *n == name) {
+        listed_name(p, n)?;
+        if p.family == Family::Debian {
+            return Some(JournalSel::Units(units.iter().map(|s| s.to_string()).collect()));
+        }
+        // Arch's FTP server runs in a container: it logs through /dev/log under its own identifier, not the unit's
+        if *n == "pure-ftpd" && p.ftp().is_container() {
+            let unit = p.unit("pure-ftpd").unwrap_or_default();
+            return Some(JournalSel::Any(vec![format!("_SYSTEMD_UNIT={unit}.service"), "SYSLOG_IDENTIFIER=pure-ftpd".into()]));
+        }
+        let mut out: Vec<String> = Vec::new();
+        for u in units.iter() {
+            let base = u.strip_suffix(".service").unwrap_or(u);
+            // logical names (and `ufw`, the firewall's old name) map to this platform's unit; others stay as they are
+            let unit = p.unit_with(base, php).map(|x| format!("{x}.service")).unwrap_or_else(|| u.to_string());
+            if !out.contains(&unit) {
+                out.push(unit);
+            }
+        }
+        // RHEL 10 / Arch replaced Redis by Valkey; RHEL 8/9 name the unit redis: either may be installed
+        if *n == "redis" {
+            for alt in ["redis.service", "valkey.service"] {
+                if !out.iter().any(|x| x == alt) {
+                    out.push(alt.to_string());
+                }
+            }
+        }
+        return Some(JournalSel::Units(out));
     }
     // an app site's service (phase 12 F9): "app-<site>"
     if let Some(site) = name.strip_prefix("app-") {
         crate::validate::slug(site).ok()?;
-        return Some(vec![crate::apprun::unit_name(site)]);
+        return Some(JournalSel::Units(vec![crate::apprun::unit_name(site)]));
     }
     let v = name.strip_prefix("php")?.strip_suffix("-fpm")?;
     crate::validate::php_version(v).ok()?;
-    Some(vec![format!("php{v}-fpm.service")])
+    if p.family == Family::Debian {
+        return Some(JournalSel::Units(vec![format!("php{v}-fpm.service")]));
+    }
+    // RHEL: php83-php-fpm; Arch: php-fpm / php-fpm-legacy of the slot that has this version (unknown: not offered)
+    let unit = p.unit_with(&format!("php{v}-fpm"), php)?;
+    Some(JournalSel::Units(vec![format!("{unit}.service")]))
 }
 
-/// File sources under /var/log: id → (path, label).
-pub const FILES: &[(&str, &str, &str)] = &[
-    ("syslog", "/var/log/syslog", "syslog"),
-    ("auth", "/var/log/auth.log", "auth.log (SSH, sudo)"),
-    ("kern", "/var/log/kern.log", "kern.log"),
-    ("mail", "/var/log/mail.log", "mail.log"),
-    ("mail.err", "/var/log/mail.err", "mail.err"),
-    ("nginx-error", "/var/log/nginx/error.log", "nginx error.log"),
-    ("nginx-access", "/var/log/nginx/access.log", "nginx access.log"),
-    ("apt-history", "/var/log/apt/history.log", "apt history"),
-    ("apt-term", "/var/log/apt/term.log", "apt terminal output"),
-    ("dpkg", "/var/log/dpkg.log", "dpkg.log"),
-    ("letsencrypt", "/var/log/letsencrypt/letsencrypt.log", "Let's Encrypt"),
-    ("ufw", "/var/log/ufw.log", "ufw.log"),
-    ("fail2ban", "/var/log/fail2ban.log", "fail2ban.log"),
-];
+/// File sources of a platform: (id, path, label). Debian = the list before the port; RHEL = `Platform::log_files`;
+/// Arch = `Platform::log_files` plus the shared ids `syslog`, `auth` and `mail`, read from the journal (Arch writes no
+/// such files), so saved alerts, default views and links work on every family. Their "path" is a description.
+pub fn files_on(p: &Platform) -> &'static [(&'static str, &'static str, &'static str)] {
+    match p.family {
+        Family::Arch => {
+            static ARCH: OnceLock<Vec<(&'static str, &'static str, &'static str)>> = OnceLock::new();
+            ARCH.get_or_init(|| {
+                let mut v = vec![
+                    ("syslog", JOURNAL_ALL, "system journal"),
+                    ("auth", JOURNAL_AUTH, "auth (SSH, sudo)"),
+                    ("mail", JOURNAL_MAIL, "mail"),
+                ];
+                v.extend(p.log_files().iter().copied().filter(|f| !["syslog", "auth", "mail"].contains(&f.0)));
+                v
+            })
+        }
+        _ => p.log_files(),
+    }
+}
 
+const JOURNAL_ALL: &str = "journal: every message";
+const JOURNAL_AUTH: &str = "journal: facilities auth, authpriv";
+const JOURNAL_MAIL: &str = "journal: facility mail";
+
+/// File sources of this host (see `files_on`).
+pub fn files() -> &'static [(&'static str, &'static str, &'static str)] {
+    files_on(platform::host())
+}
+
+/// The file sources of this host as a value that iterates like the old `FILES` slice (`for (id, path, label) in
+/// logs::FILES`), so existing callers list the host's files without a change. Debian: the list before the port.
+pub const FILES: HostFiles = HostFiles;
+
+#[derive(Clone, Copy)]
+pub struct HostFiles;
+
+impl HostFiles {
+    pub fn as_slice(self) -> &'static [(&'static str, &'static str, &'static str)] {
+        files()
+    }
+}
+
+impl IntoIterator for HostFiles {
+    type Item = &'static (&'static str, &'static str, &'static str);
+    type IntoIter = std::slice::Iter<'static, (&'static str, &'static str, &'static str)>;
+    fn into_iter(self) -> Self::IntoIter {
+        files().iter()
+    }
+}
+
+impl std::fmt::Debug for HostFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(files().iter()).finish()
+    }
+}
+
+impl PartialEq<HostFiles> for &[(&str, &str, &str)] {
+    fn eq(&self, _: &HostFiles) -> bool {
+        *self == files()
+    }
+}
+
+/// How a file source is read on a platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSource {
+    /// the file (None: the family writes none, the journal is read instead)
+    pub path: Option<&'static str>,
+    /// read from the journal when the file does not exist (outside Debian: no rsyslog installed, Arch)
+    pub journal: Option<JournalSel>,
+}
+
+/// The journal side of a shared file id outside Debian.
+fn journal_twin(p: &Platform, id: &str) -> Option<JournalSel> {
+    if p.family == Family::Debian {
+        return None;
+    }
+    match id {
+        "syslog" => Some(JournalSel::All),
+        "auth" => Some(JournalSel::Any(vec!["SYSLOG_FACILITY=4".into(), "SYSLOG_FACILITY=10".into()])),
+        "mail" => Some(JournalSel::Any(vec!["SYSLOG_FACILITY=2".into()])),
+        "kern" => Some(JournalSel::Kernel),
+        _ => None,
+    }
+}
+
+pub fn file_source_on(p: &Platform, id: &str) -> Option<FileSource> {
+    let (_, path, _) = files_on(p).iter().find(|(i, _, _)| *i == id)?;
+    Some(FileSource { path: path.starts_with('/').then_some(*path), journal: journal_twin(p, id) })
+}
+
+/// How a file source of this host is read; None = not in the whitelist.
+pub fn file_source(id: &str) -> Option<FileSource> {
+    file_source_on(platform::host(), id)
+}
+
+/// The listed path of a file source of this host (a description for journal-read ones); None = not in the whitelist.
 pub fn file_path(id: &str) -> Option<&'static str> {
-    FILES.iter().find(|(i, _, _)| *i == id).map(|(_, p, _)| *p)
+    files().iter().find(|(i, _, _)| *i == id).map(|(_, p, _)| *p)
 }
 
 /// Access logs: the level comes from the HTTP status.
@@ -263,8 +455,8 @@ pub enum LogSrc {
 impl LogSrc {
     pub fn check(&self) -> V {
         match self {
-            LogSrc::Journal { name } => journal_units(name).map(|_| ()).ok_or_else(|| format!("Unknown journal source \"{name}\".")),
-            LogSrc::File { id } => file_path(id).map(|_| ()).ok_or_else(|| format!("Unknown log file \"{id}\".")),
+            LogSrc::Journal { name } => journal_sel(name).map(|_| ()).ok_or_else(|| format!("Unknown journal source \"{name}\".")),
+            LogSrc::File { id } => file_source(id).map(|_| ()).ok_or_else(|| format!("Unknown log file \"{id}\".")),
             LogSrc::Site { owner, site, .. } => crate::validate::owner(owner).and(crate::validate::slug(site)),
         }
     }
@@ -430,11 +622,12 @@ fn offset_of(z: &str) -> Option<i64> {
 /// UTC); syslog lines without a year get the year of `now_ms` (the previous one when that lands in the future).
 pub fn parse_ts(line: &str, now_ms: i64, local_offset: i64) -> Option<i64> {
     let l = line.trim_start();
-    // 2026-12-05T13:26:23.123+07:00 / 2026-12-05 13:26:23,123 / 2026/12/05 13:26:23 / Start-Date: 2026-12-05  08:51:14
+    // 2026-12-05T13:26:23.123+07:00 / 2026-12-05 13:26:23,123 / 2026/12/05 13:26:23 / Start-Date: 2026-12-05  08:51:14 /
+    // [2026-12-05T13:26:23+0700] (pacman.log)
     static ISO: OnceLock<Regex> = OnceLock::new();
     let iso = re(
         &ISO,
-        r"^(?:(?:Start-Date|End-Date|Log started|Log ended|Commandline-Date):\s+)?(\d{4})[-/](\d{2})[-/](\d{2})[T ]+(\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?",
+        r"^\[?(?:(?:Start-Date|End-Date|Log started|Log ended|Commandline-Date):\s+)?(\d{4})[-/](\d{2})[-/](\d{2})[T ]+(\d{2}):(\d{2}):(\d{2})(?:[.,](\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?",
     );
     if let Some(c) = iso.captures(l) {
         let off = c.get(8).and_then(|z| offset_of(z.as_str())).unwrap_or(local_offset);
@@ -469,6 +662,7 @@ pub fn parse_ts(line: &str, now_ms: i64, local_offset: i64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::PhpSlot;
     use serde_json::json;
 
     const NOW: i64 = 1_796_450_000_000; // 2026-12-05 ~05:53 UTC
@@ -499,6 +693,9 @@ mod tests {
         assert_eq!(parse_ts("[Sat Dec 05 13:26:23.123456 2026] [core:error] [pid 1] x", NOW, WIB), Some(at(6, 26, 23) + 123));
         assert_eq!(parse_ts(r#"1.2.3.4 - - [05/Dec/2026:01:51:52 +0000] "GET / HTTP/1.1" 200 3459"#, NOW, WIB), Some(at(1, 51, 52)));
         assert_eq!(parse_ts("2026-12-05 13:26:23.123456 [INFO] [ols]", NOW, WIB), Some(at(6, 26, 23) + 123));
+        // Arch: pacman.log; RHEL: dnf.log
+        assert_eq!(parse_ts("[2026-12-05T13:26:23+0700] [ALPM] installed nginx (1.29.3-1)", NOW, 0), Some(at(6, 26, 23)));
+        assert_eq!(parse_ts("2026-12-05T06:26:23+0000 DDEBUG Plugins were unloaded.", NOW, WIB), Some(at(6, 26, 23)));
         // a syslog line from late December read in early January belongs to the previous year
         let jan2 = days_from_civil(2027, 1, 2) * 86_400_000;
         let dec31 = days_from_civil(2026, 12, 31) * 86_400_000 + (23 * 3600 - WIB) * 1000;
@@ -581,6 +778,10 @@ mod tests {
     fn whitelist() {
         assert_eq!(journal_units("nginx"), Some(vec!["nginx.service".to_string()]));
         assert_eq!(journal_units("kernel"), Some(vec![]));
+        assert_eq!(journal_units("neximus-panel"), Some(vec!["neximus-panel.service".to_string()]));
+        assert_eq!(journal_units("cockpit"), Some(vec!["neximus-panel.service".to_string()]));
+        assert_eq!(journal_units("cockpit-webmail"), Some(vec!["neximus-webmail.service".to_string()]));
+        assert!(!journal_names().iter().any(|n| n.starts_with("cockpit")));
         assert_eq!(journal_units("php8.3-fpm"), Some(vec!["php8.3-fpm.service".to_string()]));
         for bad in ["sshd; rm -rf /", "php9-fpm", "php8.3-fpm.service", "systemd-logind", "../nginx", ""] {
             assert!(journal_units(bad).is_none(), "{bad}");
@@ -599,5 +800,131 @@ mod tests {
         assert!(check_query(&src, &Filter::default(), 500, 1, Some("a\nb")).is_err());
         // JSON shape the API sends
         assert_eq!(serde_json::to_value(&src).unwrap(), json!({"kind": "journal", "name": "nginx"}));
+    }
+
+    fn os(text: &str) -> Platform {
+        platform::detect(text).unwrap()
+    }
+    fn deb() -> Platform {
+        os(include_str!("../tests/fixtures/os-release/ubuntu2204"))
+    }
+    fn r9() -> Platform {
+        os(include_str!("../tests/fixtures/os-release/rocky9"))
+    }
+    fn r10() -> Platform {
+        os(include_str!("../tests/fixtures/os-release/alma10"))
+    }
+    fn arch() -> Platform {
+        os(include_str!("../tests/fixtures/os-release/arch"))
+    }
+    fn units(p: &Platform, php: &PhpLayout, name: &str) -> Vec<String> {
+        match journal_sel_on(p, php, name) {
+            Some(JournalSel::Units(u)) => u,
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+
+    /// Debian/Ubuntu: exactly the whitelist of release 0.2 (names, order, units, files).
+    #[test]
+    fn debian_sources_unchanged() {
+        let p = deb();
+        let php = p.php_with(vec![]);
+        let names = journal_names_on(&p, &php);
+        let fixed: Vec<&str> = JOURNAL.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names[..fixed.len()], fixed.iter().map(|s| s.to_string()).collect::<Vec<_>>()[..]);
+        assert_eq!(names.len(), fixed.len() + crate::php::PHP_VERSIONS.len());
+        for (n, u) in JOURNAL {
+            let want = if u.is_empty() { JournalSel::Kernel } else { JournalSel::Units(u.iter().map(|s| s.to_string()).collect()) };
+            assert_eq!(journal_sel_on(&p, &php, n), Some(want), "{n}");
+        }
+        assert_eq!(units(&p, &php, "php7.4-fpm"), ["php7.4-fpm.service"]);
+        for bad in ["firewall", "firewalld", "php9-fpm"] {
+            assert_eq!(journal_sel_on(&p, &php, bad), None, "{bad}");
+        }
+        assert_eq!(files_on(&p), p.log_files());
+        assert_eq!(files_on(&p)[0], ("syslog", "/var/log/syslog", "syslog"));
+        assert_eq!(file_source_on(&p, "auth"), Some(FileSource { path: Some("/var/log/auth.log"), journal: None }));
+        assert_eq!(file_source_on(&p, "dnf"), None);
+        // the host in unit tests is the generic Debian family: the compatibility value iterates the same list
+        assert_eq!(FILES.into_iter().count(), p.log_files().len());
+        assert_eq!(p.log_files(), FILES);
+    }
+
+    #[test]
+    fn rhel_sources() {
+        let p = r9();
+        let php = p.php_with(vec![]);
+        let names = journal_names_on(&p, &php);
+        assert!(names.contains(&"firewalld".to_string()) && !names.contains(&"ufw".to_string()));
+        assert!(names.contains(&"lshttpd".to_string()) && names.contains(&"php8.3-fpm".to_string()));
+        assert_eq!(units(&p, &php, "firewalld"), ["firewalld.service"]);
+        assert_eq!(units(&p, &php, "ufw"), ["firewalld.service"]); // saved alerts of a moved panel
+        assert_eq!(units(&p, &php, "firewall"), ["firewalld.service"]);
+        assert_eq!(units(&p, &php, "ssh"), ["sshd.service"]);
+        assert_eq!(units(&p, &php, "cron"), ["crond.service"]);
+        assert_eq!(units(&p, &php, "apache2"), ["httpd.service"]);
+        assert_eq!(units(&p, &php, "redis"), ["redis.service", "valkey.service"]);
+        assert_eq!(units(&r10(), &php, "redis"), ["valkey.service", "redis.service"]);
+        assert_eq!(units(&p, &php, "pure-ftpd"), ["pure-ftpd.service", "pure-ftpd-mysql.service"]);
+        assert_eq!(units(&p, &php, "php8.3-fpm"), ["php83-php-fpm.service"]);
+        assert_eq!(units(&p, &php, "nginx"), ["nginx.service"]);
+        assert_eq!(units(&p, &php, "neximus-panel"), ["neximus-panel.service"]);
+        assert_eq!(units(&p, &php, "cockpit-agent"), ["neximus-agent.service"]);
+        assert_eq!(journal_sel_on(&p, &php, "kernel"), Some(JournalSel::Kernel));
+        // Remi offers fewer versions once the repositories were probed
+        let probed = p.php_with(vec![]).with_repo(vec![PhpSlot { id: "8.3".into(), version: "8.3".into() }]);
+        let names = journal_names_on(&p, &probed);
+        assert!(names.contains(&"php8.3-fpm".to_string()) && !names.contains(&"php7.4-fpm".to_string()));
+        // once the installed builds are known: exactly those
+        let installed = p.php_with(vec![PhpSlot { id: "8.4".into(), version: "8.4".into() }, PhpSlot { id: "8.2".into(), version: "8.2".into() }]);
+        let php_names: Vec<String> = journal_names_on(&p, &installed).into_iter().filter(|n| n.starts_with("php")).collect();
+        assert_eq!(php_names, ["php8.2-fpm", "php8.4-fpm"]);
+        assert_eq!(units(&p, &installed, "php8.4-fpm"), ["php84-php-fpm.service"]);
+        // files: RHEL's own paths under the shared ids, the journal when rsyslog is missing
+        let f = files_on(&p);
+        assert_eq!(f, p.log_files());
+        assert_eq!(file_source_on(&p, "syslog"), Some(FileSource { path: Some("/var/log/messages"), journal: Some(JournalSel::All) }));
+        assert_eq!(file_source_on(&p, "auth").unwrap().path, Some("/var/log/secure"));
+        assert_eq!(file_source_on(&p, "auth").unwrap().journal, Some(JournalSel::Any(vec!["SYSLOG_FACILITY=4".into(), "SYSLOG_FACILITY=10".into()])));
+        assert_eq!(file_source_on(&p, "mail").unwrap().path, Some("/var/log/maillog"));
+        assert_eq!(file_source_on(&p, "dnf").unwrap(), FileSource { path: Some("/var/log/dnf.log"), journal: None });
+        for gone in ["apt-history", "dpkg", "kern", "ufw", "mail.err"] {
+            assert_eq!(file_source_on(&p, gone), None, "{gone}");
+        }
+    }
+
+    #[test]
+    fn arch_sources() {
+        let p = arch();
+        let none = p.php_with(vec![]);
+        let names = journal_names_on(&p, &none);
+        assert!(!names.contains(&"lshttpd".to_string()), "OpenLiteSpeed is not offered on Arch");
+        assert!(names.contains(&"ufw".to_string()));
+        assert!(!names.iter().any(|n| n.starts_with("php")), "no PHP slot known: no PHP source");
+        assert_eq!(journal_sel_on(&p, &none, "lshttpd"), None);
+        assert_eq!(journal_sel_on(&p, &none, "php8.4-fpm"), None);
+        let slots = p.php_with(vec![PhpSlot { id: "current".into(), version: "8.5".into() }, PhpSlot { id: "legacy".into(), version: "8.3".into() }]);
+        let names = journal_names_on(&p, &slots);
+        assert_eq!(names.iter().filter(|n| n.starts_with("php")).collect::<Vec<_>>(), ["php8.3-fpm", "php8.5-fpm"]);
+        assert_eq!(units(&p, &slots, "php8.5-fpm"), ["php-fpm.service"]);
+        assert_eq!(units(&p, &slots, "php8.3-fpm"), ["php-fpm-legacy.service"]);
+        assert_eq!(units(&p, &slots, "cron"), ["cronie.service"]);
+        assert_eq!(units(&p, &slots, "ufw"), ["ufw.service"]);
+        assert_eq!(units(&p, &slots, "redis"), ["valkey.service", "redis.service"]);
+        // the FTP container logs through /dev/log under its identifier
+        assert_eq!(
+            journal_sel_on(&p, &slots, "pure-ftpd"),
+            Some(JournalSel::Any(vec![format!("_SYSTEMD_UNIT={}.service", crate::paths::os_name("pure-ftpd")), "SYSLOG_IDENTIFIER=pure-ftpd".into()]))
+        );
+        assert_eq!(journal_sel_on(&p, &slots, "pure-ftpd").unwrap().units(), [format!("{}.service", crate::paths::os_name("pure-ftpd"))]);
+        // files: the shared ids come from the journal, then the platform's files
+        let ids: Vec<&str> = files_on(&p).iter().map(|f| f.0).collect();
+        assert_eq!(ids, ["syslog", "auth", "mail", "nginx-error", "nginx-access", "pacman", "letsencrypt", "fail2ban"]);
+        assert_eq!(file_source_on(&p, "syslog"), Some(FileSource { path: None, journal: Some(JournalSel::All) }));
+        assert_eq!(file_source_on(&p, "mail"), Some(FileSource { path: None, journal: Some(JournalSel::Any(vec!["SYSLOG_FACILITY=2".into()])) }));
+        assert_eq!(file_source_on(&p, "pacman").unwrap().path, Some("/var/log/pacman.log"));
+        assert_eq!(file_source_on(&p, "kern"), None);
+        assert_eq!(file_source_on(&p, "secure"), None);
+        assert!(JournalSel::All.units().is_empty() && JournalSel::Kernel.units().is_empty());
     }
 }

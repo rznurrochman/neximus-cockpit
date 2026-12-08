@@ -10,9 +10,11 @@
 	import Toggle from '../Toggle.svelte';
 	import { Save, Undo2, RotateCcw } from '@lucide/svelte';
 
-	let { version, flavor = 'fpm' }: { version: string; flavor?: PhpFlavor } = $props();
+	// sharedCli: FPM and CLI read one php.ini and scan dir (Remi on RHEL, Arch): the CLI always follows
+	let { version, flavor = 'fpm', sharedCli = false }: { version: string; flavor?: PhpFlavor; sharedCli?: boolean } = $props();
 
-	let ini = $state<PhpIni | null>(null);
+	let ini = $state<(PhpIni & { shared_cli?: boolean }) | null>(null);
+	const shared = $derived(sharedCli || !!ini?.shared_cli);
 	/** key → new value (string) or null (remove the override); absent = unchanged */
 	let edits = $state<Record<string, string | null>>({});
 	let cliToo = $state(true);
@@ -156,7 +158,8 @@
 		{#if error}<pre class="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs whitespace-pre-wrap text-red-600 dark:text-red-400">{error}</pre>{/if}
 
 		<div class="flex flex-wrap items-center justify-between gap-3">
-			{#if flavor !== 'lsphp'}<Toggle bind:checked={cliToo} disabled={session.readOnly} label={t('Apply also to PHP CLI')} hint={t('terminal, cron and composer use the same values')} />{:else}<span></span>{/if}
+			{#if flavor !== 'lsphp' && shared}<span class="text-xs muted">{t('PHP CLI uses the same settings (one php.ini for FPM and CLI on this system).')}</span>
+			{:else if flavor !== 'lsphp'}<Toggle bind:checked={cliToo} disabled={session.readOnly} label={t('Apply also to PHP CLI')} hint={t('terminal, cron and composer use the same values')} />{:else}<span></span>{/if}
 			<div class="flex gap-2">
 				<button class="btn" disabled={!dirty || busy} onclick={() => (edits = {})}><Undo2 size={14} /> {t('Discard')}</button>
 				<button class="btn btn-primary" disabled={!dirty || busy || session.readOnly} onclick={save}><Save size={14} /> {t('Save')}</button>

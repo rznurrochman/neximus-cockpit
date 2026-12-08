@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 // Both homes belong to tenants who can swap any folder in them for a symlink while the move runs, so every root
 // step works on descriptors walked from the root-owned tenant base (tsafe): renameat between the two real `sites`
 // folders, fchown/fchmod through O_NOFOLLOW descriptors, unlinkat for cleanup (docs/SECURITY.md).
+// SELinux (RHEL): the moved folder and logs are relabeled at the end (selinux::relabel refuses a path a tenant has
+// meanwhile turned into a symlink; docs/SELINUX.md).
 
 /// Names of a site's log files in a tenant's `logs` folder (<site>.*.log*), regular files only.
 fn site_logs(logs: &OwnedFd, site: &str) -> Vec<String> {
@@ -131,7 +133,14 @@ pub async fn site_move(name: &str, from: &str, to: &str, site: &SiteSpec, old: &
         crate::web::site_apply(site).await
     };
     match step.await {
-        Ok(v) => Ok(json!({"moved": dst, "from": from, "to": to, "logs": moved.logs.len(), "apply": v})),
+        Ok(v) => {
+            // same types on both sides, but a copy across file systems or an old wrong label must not stay
+            crate::fsx::selinux::relabel(&dst).await;
+            for f in &moved.logs {
+                crate::fsx::selinux::relabel(&to_home.join("logs").join(f)).await;
+            }
+            Ok(json!({"moved": dst, "from": from, "to": to, "logs": moved.logs.len(), "apply": v}))
+        }
         Err(e) => {
             log.line(format!("Failed: {e}. Putting everything back…"));
             moved.undo(log).await;

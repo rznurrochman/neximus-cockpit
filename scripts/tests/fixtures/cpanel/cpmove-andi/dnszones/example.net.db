@@ -1,0 +1,8 @@
+$TTL 14400
+$ORIGIN example.net.
+@	86400	IN	SOA	ns1.example.net. hostmaster.example.net. ( 2024010101 3600 1800 1209600 86400 )
+@	IN	NS	ns1.example.net.
+@	IN	A	203.0.113.10
+www	IN	A	203.0.113.10
+mail	IN	A	203.0.113.10
+@	IN	MX	10 mail.example.net.

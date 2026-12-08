@@ -1,0 +1,5 @@
+id	name	type	dom_id	db_server_id	default_user_id
+1	wp_example	mysql	1	1	1
+2	shop	mysql	2	1	2
+3	remote_db	mysql	1	2	NULL
+4	pg_other	postgresql	6	3	4

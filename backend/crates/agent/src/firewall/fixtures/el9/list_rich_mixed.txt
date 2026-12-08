@@ -1,0 +1,12 @@
+rule family="ipv4" source address="198.51.100.0/24" port port="5432" protocol="tcp" accept
+rule family="ipv6" source address="2001:db8::/32" port port="443" protocol="tcp" accept
+rule priority="-100" family="ipv4" source address="203.0.113.66" port port="22" protocol="tcp" drop
+rule priority="-100" port port="8080" protocol="tcp" drop
+rule family="ipv4" source address="203.0.113.8" port port="8000-8100" protocol="udp" accept
+rule family="ipv4" source address="203.0.113.9" port port="3306" protocol="tcp" accept
+rule family="ipv4" source address="203.0.113.7/32" port port="3306" protocol="tcp" accept
+rule family="ipv6" source address="2001:DB8::1" port port="3306" protocol="tcp" accept
+rule family="ipv4" source address="198.51.100.5/24" port port="3306" protocol="tcp" accept
+rule family="ipv4" source address="203.0.113.5" accept
+rule family="ipv4" source address="203.0.113.6" service name="ssh" accept
+rule priority="-100" family="ipv4" source address="203.0.113.6" port port="25" protocol="tcp" reject

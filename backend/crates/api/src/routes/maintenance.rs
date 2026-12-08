@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cockpit_proto::maintenance::{self as m, CleanupItem};
+use cockpit_proto::platform::{self, AutoUpdates, Feature, PkgMgr};
 use cockpit_proto::Op;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +28,24 @@ pub fn router() -> Router<AppState> {
 
 fn now() -> i64 {
     crate::util::now()
+}
+
+/// Label and description of the package cache category per package manager.
+pub fn pkg_cache_texts(p: PkgMgr) -> (&'static str, &'static str) {
+    match p {
+        PkgMgr::Apt => ("Cache paket apt", "Paket .deb yang sudah terpasang."),
+        PkgMgr::Dnf => ("Cache paket dnf", "Paket .rpm yang sudah terpasang."),
+        PkgMgr::Pacman => ("Cache paket pacman", "Versi paket lama di cache pacman (versi terbaru tetap disimpan)."),
+    }
+}
+
+/// The aaPanel Redis move (packages.redis.io, apt): Debian/Ubuntu only.
+fn redis_supported() -> AppResult<()> {
+    if platform::host().supports(Feature::RedisMigration) {
+        Ok(())
+    } else {
+        Err(AppError::bad("The Redis migration is for Debian/Ubuntu servers migrated from aaPanel only."))
+    }
 }
 
 fn gb(b: u64) -> String {
@@ -77,7 +96,7 @@ enum Action {
 }
 
 fn needs_login(id: &str) -> bool {
-    id.starts_with("docker_volume:") || id.starts_with("old_backup:") || id.starts_with("path:/var/lib/cockpit/backups/")
+    id.starts_with("docker_volume:") || id.starts_with("old_backup:") || id.starts_with("path:/var/lib/neximus/backups/")
 }
 
 fn str_of(v: &Value, k: &str) -> String {
@@ -245,16 +264,12 @@ async fn scan(state: &AppState) -> AppResult<Scan> {
     }
     let apt = a["apt_bytes"].as_u64().unwrap_or(0);
     if apt > 0 {
+        // the platform's package cache (id and wire name kept: "apt_cache")
+        let (label, desc) = pkg_cache_texts(platform::host().pkg());
+        let dir = a["pkg_cache"]["path"].as_str().unwrap_or("/var/cache/apt/archives").to_string();
+        let command = a["pkg_cache"]["command"].as_str().unwrap_or("apt-get clean").to_string();
         actions.insert("apt_cache".into(), Action::Agent(CleanupItem::AptCache));
-        cats.push(category(
-            "apt_cache",
-            "Cache paket apt",
-            "Paket .deb yang sudah terpasang.",
-            true,
-            true,
-            false,
-            vec![Item { id: "apt_cache".into(), label: "/var/cache/apt/archives".into(), bytes: apt, path: Some("/var/cache/apt/archives".into()), command: "apt-get clean".into() }],
-        ));
+        cats.push(category("apt_cache", label, desc, true, true, false, vec![Item { id: "apt_cache".into(), label: dir.clone(), bytes: apt, path: Some(dir), command }]));
     }
     let mut by_cat: HashMap<String, Vec<Item>> = HashMap::new();
     for p in a["paths"].as_array().cloned().unwrap_or_default() {
@@ -536,6 +551,7 @@ pub fn next_window(now: i64) -> i64 {
 }
 
 pub async fn schedule_migration(state: &AppState, at: Option<i64>) -> AppResult<Migration> {
+    redis_supported()?;
     let mut mig = load_migration(state).await;
     if mig.state == "running" {
         return Err(AppError::conflict("The migration is running."));
@@ -566,6 +582,9 @@ pub async fn unschedule_migration(state: &AppState) -> AppResult<Migration> {
 }
 
 async fn redis_view(state: &AppState) -> AppResult<Value> {
+    if redis_supported().is_err() {
+        return Ok(json!({ "supported": false }));
+    }
     let a = state.agent.call("maintenance", Op::RedisStatus).await?;
     let mig = load_migration(state).await;
     Ok(json!({ "old": a["old"], "new": a["new"], "agent_state": a["state"], "migration": mig, "window": { "from": "01:00", "to": "02:00" } }))
@@ -611,6 +630,7 @@ pub fn redis_busy() -> bool {
 
 /// Start the migration as a job (from the endpoint or the scheduler).
 pub async fn start_migration(state: &AppState, actor: &str, owner_id: i64) -> AppResult<String> {
+    redis_supported()?;
     if REDIS_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(AppError::conflict("The Redis migration is already running."));
     }
@@ -671,6 +691,7 @@ async fn redis_run(State(state): State<AppState>, user: CurrentUser, Json(b): Js
 }
 
 async fn redis_rollback(State(state): State<AppState>, user: CurrentUser, Json(b): Json<Confirm>) -> AppResult<Json<Value>> {
+    redis_supported()?;
     user.require_admin()?;
     user.refuse_token()?;
     if b.confirm != "redis" {
@@ -700,7 +721,7 @@ async fn redis_rollback(State(state): State<AppState>, user: CurrentUser, Json(b
     Ok(Json(json!({ "job_id": id })))
 }
 
-// ------------------------------------------------------------------ CLI (root on the server: `cockpit redis-migration ...`)
+// ------------------------------------------------------------------ CLI (root on the server: `neximus redis-migration ...`)
 
 async fn cli_audit(state: &AppState, action: &str, detail: &str) {
     let _ = sqlx::query("INSERT INTO audit_log (user_id, username, action, target, detail, ip, created_at) VALUES (NULL, 'root', ?, 'redis', ?, 'cli', ?)")
@@ -737,14 +758,16 @@ pub async fn cli_cancel(state: &AppState) -> anyhow::Result<Value> {
 /// Owner decision (6 Dec 2026): security updates stay automatic but the critical packages are held back. Applied
 /// once (the first start after the upgrade); later changes come from the health center.
 async fn apply_default_unattended(state: &AppState) {
-    if crate::db::setting(state, "unattended_blacklist").await.is_some() {
+    // CentOS Stream / Arch: check + notify only, nothing to switch on
+    if crate::db::setting(state, "unattended_blacklist").await.is_some() || platform::host().auto_updates() == AutoUpdates::NotifyOnly {
         return;
     }
     let list = crate::routes::health::default_blacklist();
     match state.agent.call("maintenance", Op::UnattendedConfig { enabled: true, blacklist: list.clone() }).await {
         Ok(_) => {
             let _ = crate::db::set_setting(state, "unattended_blacklist", &serde_json::to_string(&list).unwrap_or_default()).await;
-            log_maintenance(state, "security_updates", "ok", "default unattended-upgrades policy applied (critical packages held)", None).await;
+            let what = if platform::host().auto_updates() == AutoUpdates::DnfAutomatic { "dnf-automatic" } else { "unattended-upgrades" };
+            log_maintenance(state, "security_updates", "ok", &format!("default {what} policy applied (critical packages held)"), None).await;
         }
         Err(e) => tracing::warn!("unattended-upgrades policy: {e}"),
     }
@@ -752,7 +775,15 @@ async fn apply_default_unattended(state: &AppState) {
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        // as soon as the agent answers (an installer restarting the panel within 30 s used to leave the default
+        // unapplied until the next quiet start)
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for _ in 0..30 {
+            if state.agent.call("maintenance", Op::Ping).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         apply_default_unattended(&state).await;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         let mut last_health = 0i64;
@@ -772,6 +803,9 @@ pub fn spawn(state: AppState) {
             }
             if let Err(e) = scheduled_cleanup(&state).await {
                 tracing::warn!("scheduled cleanup: {e}");
+            }
+            if let Err(e) = notify_updates(&state).await {
+                tracing::warn!("update notification: {e}");
             }
             if now() - last_health >= 1800 {
                 last_health = now();
@@ -842,7 +876,12 @@ fn busy_reason(state: &AppState, apt_busy: bool) -> Option<String> {
         return Some("migrasi Redis berjalan".into());
     }
     if apt_busy {
-        return Some("apt/dpkg berjalan".into());
+        return Some(match platform::host().pkg() {
+            PkgMgr::Apt => "apt/dpkg berjalan",
+            PkgMgr::Dnf => "dnf/rpm berjalan",
+            PkgMgr::Pacman => "pacman berjalan",
+        }
+        .into());
     }
     let kinds = state.jobs.running_kinds();
     kinds
@@ -938,6 +977,9 @@ async fn auto_reboot(state: &AppState) -> AppResult<()> {
 
 /// Start a scheduled migration inside its window; outside the window it moves to the next night.
 async fn scheduled_migration(state: &AppState) -> AppResult<()> {
+    if redis_supported().is_err() {
+        return Ok(());
+    }
     let mut mig = load_migration(state).await;
     if mig.state != "scheduled" {
         return Ok(());
@@ -965,6 +1007,9 @@ async fn scheduled_migration(state: &AppState) -> AppResult<()> {
 
 /// Seven days after a good migration: archive and remove /www/server/redis.
 async fn remove_old_redis(state: &AppState) -> AppResult<()> {
+    if redis_supported().is_err() {
+        return Ok(());
+    }
     let mut mig = load_migration(state).await;
     if mig.state != "done" || mig.old_removed_at.is_some() {
         return Ok(());
@@ -1022,6 +1067,55 @@ async fn scheduled_cleanup(state: &AppState) -> AppResult<()> {
         crate::notify::send(state, "disk_cleanup", "Pembersihan disk terjadwal", &format!("{} dibebaskan.", gb(freed))).await;
     }
     Ok(())
+}
+
+/// CentOS Stream / Arch (check + notify only): once a day from 09:00 WIB, a Telegram message when the pending
+/// updates changed since the last message (Arch: security fixes first).
+async fn notify_updates(state: &AppState) -> AppResult<()> {
+    if platform::host().auto_updates() != AutoUpdates::NotifyOnly {
+        return Ok(());
+    }
+    let t = now();
+    let day = m::wib_day(t).to_string();
+    if m::wib_minute(t) < 9 * 60 || crate::db::setting(state, "updates_notified_day").await.as_deref() == Some(day.as_str()) {
+        return Ok(());
+    }
+    crate::db::set_setting(state, "updates_notified_day", &day).await?;
+    let p = crate::routes::health::probe(state).await?;
+    let pending: Vec<m::Upgradable> = serde_json::from_value(p["pending"].clone()).unwrap_or_default();
+    let Some((title, body, key)) = update_message(&pending) else { return Ok(()) };
+    if crate::db::setting(state, "updates_notified_set").await.as_deref() == Some(key.as_str()) {
+        return Ok(());
+    }
+    crate::db::set_setting(state, "updates_notified_set", &key).await?;
+    crate::notify::send(state, "health_degraded", &title, &body).await;
+    log_maintenance(state, "updates_check", "ok", &body, None).await;
+    Ok(())
+}
+
+/// The daily message about pending updates (pure, tested): (title, body, a key of the set).
+pub fn update_message(pending: &[m::Upgradable]) -> Option<(String, String, String)> {
+    if pending.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = pending.iter().map(|u| u.package.as_str()).collect();
+    names.sort();
+    let key = names.join(" ");
+    let sec: Vec<&str> = pending.iter().filter(|u| u.security).map(|u| u.package.as_str()).collect();
+    let show = |v: &[&str]| {
+        let mut s = v.iter().take(10).copied().collect::<Vec<_>>().join(", ");
+        if v.len() > 10 {
+            s.push_str(&format!(" (+{})", v.len() - 10));
+        }
+        s
+    };
+    let title = if sec.is_empty() { format!("{} update paket tersedia", pending.len()) } else { format!("{} paket rentan menunggu update", sec.len()) };
+    let mut body = String::new();
+    if !sec.is_empty() {
+        body.push_str(&format!("Perbaikan keamanan: {}.\n", show(&sec)));
+    }
+    body.push_str(&format!("Semua update ({}): {}.\nPlatform ini hanya mengecek dan memberi tahu; update dari panel: Layanan → Paket.", pending.len(), show(&names)));
+    Some((title, body, key))
 }
 
 /// Once a day when the score is below 70.
@@ -1087,8 +1181,21 @@ mod tests {
     fn token_rules() {
         assert!(needs_login("docker_volume:x"));
         assert!(needs_login("old_backup:3"));
-        assert!(needs_login("path:/var/lib/cockpit/backups/andi/a.tar.zst"));
+        assert!(needs_login("path:/var/lib/neximus/backups/andi/a.tar.zst"));
         assert!(!needs_login("journal"));
         assert!(!needs_login("path:/var/cache/nginx/fastcgi"));
+    }
+
+    #[test]
+    fn update_messages() {
+        let u = |p: &str, sec: bool| m::Upgradable { package: p.into(), version: "1".into(), suites: vec![], security: sec, held: false };
+        assert_eq!(update_message(&[]), None);
+        let (t, b, k) = update_message(&[u("openssl", true), u("bash", false)]).unwrap();
+        assert_eq!(t, "1 paket rentan menunggu update");
+        assert!(b.starts_with("Perbaikan keamanan: openssl."));
+        assert_eq!(k, "bash openssl");
+        let (t, _, _) = update_message(&[u("bash", false)]).unwrap();
+        assert_eq!(t, "1 update paket tersedia");
+        assert_eq!(pkg_cache_texts(PkgMgr::Apt), ("Cache paket apt", "Paket .deb yang sudah terpasang."));
     }
 }

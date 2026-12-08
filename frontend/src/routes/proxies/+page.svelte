@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { sourceLabel } from '#lib/format.ts';
 	import DataTable, { type Col, type Filter, type BulkAction } from '#lib/components/DataTable.svelte';
 	import { runBulk } from '#lib/bulk.svelte.ts';
 	import { t } from '#lib/i18n.svelte.ts';
@@ -283,7 +284,7 @@
 				<a class="inline-flex items-center gap-1 font-medium hover:underline" href="{p.cert_id ? 'https' : 'http'}://{p.domains[0]}" target="_blank" rel="noreferrer">{p.domains[0]} <ExternalLink size={11} class="text-zinc-400" /></a>
 				{#if p.domains.length > 1}<span class="text-xs muted">+{p.domains.length - 1}</span>{/if}
 				{#if p.cf_config_id}<span title={p.cf_proxied ? t('Cloudflare proxied') : t('Cloudflare DNS only')}><Cloud size={12} class="ml-1 inline {p.cf_proxied ? 'text-orange-500' : 'text-zinc-400'}" /></span>{/if}
-				{#if p.source === 'aapanel'}<span class="pill pill-violet ml-1">{t("aaPanel")}</span>{/if}
+				{#if sourceLabel(p.source)}<span class="pill pill-violet ml-1">{sourceLabel(p.source)}</span>{/if}
 				<RoleBadge item={p} owner={p.owner} compact />
 			</td>
 			<td data-label={t("Target")} class="mono">

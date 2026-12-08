@@ -1,0 +1,13 @@
+# Weekly rebuild of the Pure-FTPd image (Debian security updates): a build without cache replaces
+# neximus/pure-ftpd:current and restarts neximus-pure-ftpd.service only when a package version changed.
+[Unit]
+Description=Neximus Cockpit: rebuild the Pure-FTPd container image
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /usr/local/share/neximus/pure-ftpd/ftp-container.sh rebuild
+TimeoutStartSec=30min
+Nice=10

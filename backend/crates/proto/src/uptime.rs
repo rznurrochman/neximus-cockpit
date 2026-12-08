@@ -410,7 +410,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         };
-        let cert = Some(("/etc/cockpit/ssl/demo/fullchain.pem".to_string(), "/etc/cockpit/ssl/demo/privkey.pem".to_string()));
+        let cert = Some(("/etc/neximus/ssl/demo/fullchain.pem".to_string(), "/etc/neximus/ssl/demo/privkey.pem".to_string()));
         w(&status_conf_path("status.example.com"), &status_page_config("status.example.com", cert, "main", 7800, &ctx));
         w(&status_conf_path("status.example.org"), &status_page_config("status.example.org", None, "other-page", 7800, &ctx));
     }
@@ -424,6 +424,6 @@ mod tests {
         let https = status_page_config("status.example.com", Some(("/c/f.pem".into(), "/c/k.pem".into())), "main", 7800, &ctx);
         assert!(https.contains("listen 443 ssl") && https.contains("return 301 https://"));
         assert!(https.contains("/status/main.json;") && https.contains("location / { return 404; }"));
-        assert_eq!(status_conf_path("status.example.com"), "/etc/nginx/cockpit/http/31-status-status-example-com.conf");
+        assert_eq!(status_conf_path("status.example.com"), "/etc/nginx/neximus/http/31-status-status-example-com.conf");
     }
 }

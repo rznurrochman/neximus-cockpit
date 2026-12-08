@@ -249,7 +249,7 @@
 			{/if}
 			<div class="flex items-start gap-2 rounded-md px-3 py-2 text-[12px]" style="background: var(--surface-2)">
 				<ShieldAlert size={14} class="mt-0.5 shrink-0" />
-				<span>{t('Locked out? As root on the server run')} <span class="font-mono">cockpit admin --allow-ip-reset</span> {t('to switch the allowlist off.')}</span>
+				<span>{t('Locked out? As root on the server run')} <span class="font-mono">neximus admin --allow-ip-reset</span> {t('to switch the allowlist off.')}</span>
 			</div>
 			{#if allowErr}<div class="rounded-md border border-red-500/20 bg-red-500/10 px-3 py-2 text-[13px] text-red-600 dark:text-red-400" role="alert">{allowErr}</div>{/if}
 			<div class="flex justify-end"><button class="btn btn-primary" onclick={saveAllow} disabled={busy || !changed || session.readOnly || !!allow.pending}><Save size={15} /> {t('Apply')}</button></div>

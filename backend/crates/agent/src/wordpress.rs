@@ -82,19 +82,20 @@ fn site_dirs(owner: &str, name: &str, web_root: &str) -> R<(UserInfo, PathBuf, P
     Ok((u, dir, root))
 }
 
-/// PHP CLI for a site: php<v>, then the LSPHP binary of that version, then the default php.
+/// PHP CLI for a site: the CLI of its version in the host's PHP layout (Debian /usr/bin/php<v>, Remi
+/// /opt/remi/php<XY>/root/usr/bin/php, Arch php / php-legacy), then the LSPHP binary of that version, then the
+/// default php (`php::default_cli`).
 fn php_cli(version: Option<&str>) -> String {
     if let Some(v) = version.filter(|v| validate::php_version(v).is_ok()) {
-        let deb = format!("/usr/bin/php{v}");
-        if Path::new(&deb).exists() {
-            return deb;
+        if let Some(c) = crate::php::cli_of(v) {
+            return c;
         }
         let ls = format!("/usr/local/lsws/lsphp{}/bin/php", v.replace('.', ""));
         if Path::new(&ls).exists() {
             return ls;
         }
     }
-    "/usr/bin/php".into()
+    crate::php::default_cli()
 }
 
 /// One WP-CLI run as the tenant. `read_only` skips loading plugins and themes.
@@ -218,7 +219,7 @@ pub async fn cli_status() -> R<Value> {
         return Ok(json!({ "installed": false, "version": null }));
     }
     // `--allow-root` only for this version print: no WordPress is loaded
-    let o = cmd("/usr/bin/php").args([WP_BIN, "--version", "--allow-root", "--no-color"]).timeout(30).output().await?;
+    let o = cmd(&crate::php::default_cli()).args([WP_BIN, "--version", "--allow-root", "--no-color"]).timeout(30).output().await?;
     let v = o.stdout.trim().strip_prefix("WP-CLI ").map(|s| s.to_string());
     Ok(json!({ "installed": true, "version": v }))
 }

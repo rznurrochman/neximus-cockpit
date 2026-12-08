@@ -1,11 +1,11 @@
 <script lang="ts">
-	// "Install software": what is installed (version, upgrade available, held by apt), with Install / Upgrade /
+	// "Install software": what is installed (version, upgrade available, held by apt-mark / dnf versionlock), with Install / Upgrade /
 	// Uninstall. Uninstall must be confirmed by typing the label and is disabled while the software is in use.
 	import DataTable, { type Col, type Filter, type BulkAction } from './DataTable.svelte';
 	import { runBulk } from '#lib/bulk.svelte.ts';
 	import { t } from '#lib/i18n.svelte.ts';
 	import { onMount } from 'svelte';
-	import { api } from '#lib/api.ts';
+	import { api, platformInfo } from '#lib/api.ts';
 	import { session } from '#lib/session.svelte.ts';
 	import { toasts, dialogs, runJob } from '#lib/ui.svelte.ts';
 	import type { PackageRow } from '#lib/types.ts';
@@ -14,6 +14,15 @@
 	let { onchange }: { onchange?: () => void } = $props();
 
 	let list = $state<PackageRow[] | null>(null);
+	// the package manager of this server (apt until known: the texts of release 0.2)
+	let pkg = $state<'apt' | 'dnf' | 'pacman'>('apt');
+	const removeText = (label: string) =>
+		({
+			apt: t('apt remove keeps data and configuration. Type "{label}" to confirm.', { label }),
+			dnf: t('dnf remove keeps data, configuration and dependencies. Type "{label}" to confirm.', { label }),
+			pacman: t('pacman -R keeps data and dependencies (configuration files are saved as .pacsave). Type "{label}" to confirm.', { label })
+		})[pkg];
+	const heldText = $derived({ apt: t('apt-mark hold: not upgraded with the system'), dnf: t('dnf versionlock: not upgraded with the system'), pacman: t('held: not upgraded with the system') }[pkg]);
 
 	async function load() {
 		try {
@@ -23,7 +32,10 @@
 			list = [];
 		}
 	}
-	onMount(load);
+	onMount(() => {
+		load();
+		platformInfo().then((p) => (pkg = p.pkg)).catch(() => {});
+	});
 
 	// groups keep PHP-FPM and LSPHP versions together and the web servers side by side
 	const GROUPS: [string, string, number][] = [
@@ -59,7 +71,9 @@
 		done();
 	}
 	async function upgrade(p: PackageRow) {
-		const w = warnings(p);
+		const w = [...warnings(p)];
+		// Arch has no partial upgrades: one component means the whole system
+		if (pkg === 'pacman') w.push(t('Arch Linux: this upgrades the whole system (pacman -Syu).'));
 		const body = [t('{from} → {to}', { from: p.version ?? '?', to: p.candidate ?? '?' }), ...w].join('\n');
 		if (!(await dialogs.confirm({ title: t('Upgrade {name}?', { name: p.label }), body, confirm: t('Upgrade'), danger: w.length > 0 }))) return;
 		await runJob(() => api.system.upgrade(p.component), t('Upgrade {name}', { name: p.label }));
@@ -69,7 +83,7 @@
 		if (inUse(p).length) return;
 		const typed = await dialogs.prompt({
 			title: t('Uninstall {name}?', { name: p.label }),
-			label: t('apt remove keeps data and configuration. Type "{label}" to confirm.', { label: p.label }),
+			label: removeText(p.label),
 			placeholder: p.label,
 			confirm: t('Uninstall')
 		});
@@ -126,6 +140,7 @@
 			run: async (rows) => {
 				const todo = rows.filter((p) => p.installed && p.upgradable);
 				const w = todo.flatMap((p) => warnings(p).map((x) => `${p.label}: ${x}`));
+				if (pkg === 'pacman') w.push(t('Arch Linux: this upgrades the whole system (pacman -Syu).'));
 				if (w.length && !(await dialogs.confirm({ title: t('Upgrade {n} packages?', { n: todo.length }), body: w.join('\n'), confirm: t('Upgrade'), danger: true }))) return;
 				await runBulk(todo, { label: t('Upgrade'), name: (p) => p.label, run: (p) => runJob(() => api.system.upgrade(p.component), t('Upgrade {name}', { name: p.label })) });
 				done();
@@ -162,7 +177,7 @@
 					{:else}
 						<span class="pill pill-zinc">{t('Not installed')}</span>
 					{/if}
-					{#if p.held}<span class="pill pill-zinc" title={t('apt-mark hold: not upgraded with the system')}><Lock size={10} /> {t('held')}</span>{/if}
+					{#if p.held}<span class="pill pill-zinc" title={heldText}><Lock size={10} /> {t('held')}</span>{/if}
 				</span>
 			</td>
 			<td data-label={t('Version')} class="mono text-[12px]">

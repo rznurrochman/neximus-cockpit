@@ -2,10 +2,35 @@
 // Regenerate the key list with scripts in docs/FRONTEND.md; missing keys fall back to English.
 import { idSites } from './id-sites';
 import { idOps } from './id-ops';
+// RHEL / Arch port: one file per work package (docs/PLATFORMS.md)
+import { idPlatformPkg } from './id-platform-pkg';
+import { idPlatformUpd } from './id-platform-upd';
+import { idPlatformPhp } from './id-platform-php';
+import { idPlatformFw } from './id-platform-fw';
+import { idPlatformSel } from './id-platform-sel';
+import { idPlatformDb } from './id-platform-db';
+import { idPlatformFtp } from './id-platform-ftp';
+import { idPlatformLogs } from './id-platform-logs';
+import { idPlatformSec } from './id-platform-sec';
+import { idPlatformMail } from './id-platform-mail';
+import { idPlatformApps } from './id-platform-apps';
+import { idPlatformEng } from './id-platform-eng';
 
 export const id: Record<string, string> = {
 	...idSites,
 	...idOps,
+	...idPlatformPkg,
+	...idPlatformUpd,
+	...idPlatformPhp,
+	...idPlatformFw,
+	...idPlatformSel,
+	...idPlatformDb,
+	...idPlatformFtp,
+	...idPlatformLogs,
+	...idPlatformSec,
+	...idPlatformMail,
+	...idPlatformApps,
+	...idPlatformEng,
 	"{from} → {to}": "{from} → {to}",
 	"Upgrade {name}?": "Upgrade {name}?",
 	"Upgrade {name}": "Upgrade {name}",
@@ -965,7 +990,7 @@ export const id: Record<string, string> = {
 	"Builds the ModSecurity module for the installed nginx and downloads the OWASP Core Rule Set. Takes a few minutes; nginx is tested before reload.": "Membangun modul ModSecurity untuk nginx yang terpasang dan mengunduh OWASP Core Rule Set. Butuh beberapa menit; nginx diuji sebelum di-reload.",
 	"Install ModSecurity": "Pasang ModSecurity",
 	"Ban {ip}?": "Blokir {ip}?",
-	"Fail2ban blocks this address on every port (jail cockpit-waf).": "Fail2ban memblokir alamat ini di semua port (jail cockpit-waf).",
+	"Fail2ban blocks this address on every port (jail neximus-waf).": "Fail2ban memblokir alamat ini di semua port (jail neximus-waf).",
 	"UNION SELECT, sleep(), stacked queries in the URL": "UNION SELECT, sleep(), query bertumpuk di URL",
 	"<script>, javascript:, event handlers in the URL": "<script>, javascript:, event handler di URL",
 	"../ and encoded variants, /etc/passwd": "../ dan variasi ter-encode, /etc/passwd",
@@ -1318,12 +1343,11 @@ export const id: Record<string, string> = {
 	"Also delete its certificate": "Hapus juga sertifikatnya",
 	"Webmail removed from {domain}": "Webmail dihapus dari {domain}",
 	"Install ManageSieve?": "Pasang ManageSieve?",
-	"Installs dovecot-managesieved listening on 127.0.0.1:4190 only, validates the configuration and reloads Dovecot. A reload keeps IMAP connections open; on any error the change is rolled back.": "Memasang dovecot-managesieved yang hanya listen di 127.0.0.1:4190, memvalidasi konfigurasi lalu reload Dovecot. Reload tidak memutus koneksi IMAP; bila ada error perubahan dikembalikan.",
 	"Install ManageSieve": "Pasang ManageSieve",
 	"Import from Roundcube?": "Impor dari Roundcube?",
 	"Copies identities, signatures and contacts of {users} Roundcube users into the new webmail. Roundcube itself is not changed.": "Menyalin identitas, tanda tangan dan kontak {users} pengguna Roundcube ke webmail baru. Roundcube sendiri tidak diubah.",
 	"Import from Roundcube": "Impor dari Roundcube",
-	"The webmail service (cockpit-webmail) is not installed on this server. It is installed together with Cockpit updates.": "Layanan webmail (cockpit-webmail) belum terpasang di server ini. Layanan ini terpasang bersama update Cockpit.",
+	"The webmail service (neximus-webmail) is not installed on this server. It is installed together with Cockpit updates.": "Layanan webmail (neximus-webmail) belum terpasang di server ini. Layanan ini terpasang bersama update Cockpit.",
 	"Filters and auto-reply need ManageSieve": "Filter dan balasan otomatis butuh ManageSieve",
 	"Dovecot is reloaded, not restarted: open IMAP sessions keep working.": "Dovecot di-reload, bukan di-restart: sesi IMAP yang terbuka tetap berjalan.",
 	"Webmail addresses": "Alamat webmail",
@@ -1787,7 +1811,7 @@ export const id: Record<string, string> = {
 	"New passphrase": "Passphrase baru",
 	"Use my own": "Pakai milik sendiri",
 	"Add --list to see the sets on the destination, --dry-run to see what would happen, or --only sites,databases to restore part of it (config, databases, sites, mail, docker). The firewall is only restored with --with-firewall. The script refuses to run on a server that already runs Cockpit unless --force is given.": "Tambahkan --list untuk melihat set di tujuan, --dry-run untuk melihat apa yang akan dilakukan, atau --only sites,databases untuk memulihkan sebagian (config, databases, sites, mail, docker). Firewall hanya dipulihkan dengan --with-firewall. Script menolak berjalan di server yang sudah memakai Cockpit kecuali dengan --force.",
-	"SFTP needs the private key of this server (/var/lib/cockpit/backup-ssh/id_ed25519): keep a copy of it outside the server too.": "SFTP butuh private key server ini (/var/lib/cockpit/backup-ssh/id_ed25519): simpan juga salinannya di luar server.",
+	"SFTP needs the private key of this server (/var/lib/neximus/backup-ssh/id_ed25519): keep a copy of it outside the server too.": "SFTP butuh private key server ini (/var/lib/neximus/backup-ssh/id_ed25519): simpan juga salinannya di luar server.",
 	"The files are restored into the folder sites/{name}. No website is created: create a website named \"{name}\" afterwards to serve them. The current site is not touched.": "File dipulihkan ke folder sites/{name}. Website tidak dibuat otomatis: buat website bernama \"{name}\" setelahnya untuk menyajikannya. Situs yang sekarang tidak diubah.",
 	"The compose folder is restored as stack \"{name}\"; it is not started. The current stack is not touched.": "Folder compose dipulihkan sebagai stack \"{name}\" dan tidak dijalankan. Stack yang sekarang tidak diubah.",
 	"Messages missing from mailbox {m} are added back; nothing is deleted or overwritten. dovecot re-indexes it.": "Email yang hilang dari mailbox {m} dikembalikan; tidak ada yang dihapus atau ditimpa. dovecot mengindeks ulang.",
@@ -2265,7 +2289,7 @@ export const id: Record<string, string> = {
 	"Off = the page answers 404.": "Mati = halaman menjawab 404.",
 	"Confirm it is you: enter the code from your authenticator app, or use a passkey.": "Pastikan ini Anda: masukkan kode dari aplikasi authenticator, atau gunakan passkey.",
 	"Confirm it is you with a passkey.": "Pastikan ini Anda dengan passkey.",
-	"This address is not on the panel allowlist. Ask an administrator, or reset it on the server with: cockpit admin --allow-ip-reset": "Alamat ini tidak ada di daftar IP yang diizinkan. Minta ke administrator, atau reset di server dengan: cockpit admin --allow-ip-reset",
+	"This address is not on the panel allowlist. Ask an administrator, or reset it on the server with: neximus admin --allow-ip-reset": "Alamat ini tidak ada di daftar IP yang diizinkan. Minta ke administrator, atau reset di server dengan: neximus admin --allow-ip-reset",
 	"Use a passkey": "Gunakan passkey",
 	"Sign in with a passkey": "Masuk dengan passkey",
 	"Passkeys: {reason}": "Passkey: {reason}",
@@ -2525,7 +2549,7 @@ export const id: Record<string, string> = {
 	"Each container is recreated from the new image: it restarts (a few seconds of downtime). Its settings, volumes and networks are kept. If the new version does not become healthy, Cockpit rolls back to the previous image automatically.": "Setiap container dibuat ulang dari image baru: container restart (mati beberapa detik). Pengaturan, volume, dan jaringannya tetap. Bila versi baru tidak sehat, Cockpit otomatis kembali ke image sebelumnya.",
 	"Nothing to update.": "Tidak ada yang perlu di-update.",
 	"Back up named volumes first": "Backup volume dulu",
-	"Archives the volumes to /var/lib/cockpit/backups/image-updates (kept 14 days) before pulling. Slower for large volumes.": "Mengarsipkan volume ke /var/lib/cockpit/backups/image-updates (disimpan 14 hari) sebelum pull. Lebih lambat untuk volume besar.",
+	"Archives the volumes to /var/lib/neximus/backups/image-updates (kept 14 days) before pulling. Slower for large volumes.": "Mengarsipkan volume ke /var/lib/neximus/backups/image-updates (disimpan 14 hari) sebelum pull. Lebih lambat untuk volume besar.",
 	"Update {n}": "Update {n}",
 	"Scan {image}": "Scan {image}",
 	"Severity": "Tingkat",
@@ -2714,4 +2738,15 @@ export const id: Record<string, string> = {
 	"Open Account → Connect Telegram and scan the QR code (or send /pair CODE to the bot).": "Buka Akun → Hubungkan Telegram lalu scan kode QR (atau kirim /pair KODE ke bot).",
 	"Press Send test.": "Tekan Kirim tes.",
 	"Image updates of stack {name}": "Update image stack {name}",
+	// file manager: right-click menu, 7z
+	"Extract here": "Ekstrak di sini",
+	"Extract to…": "Ekstrak ke…",
+	"Copy path": "Salin path",
+	"Path copied": "Path disalin",
+	"The browser did not allow copying": "Browser tidak mengizinkan penyalinan",
+	"Compress {n} items": "Kompres {n} item",
+	"Delete {n} items": "Hapus {n} item",
+	"Into folder (path in the container)": "Ke folder (path di dalam container)",
+	"Extracted {n} file(s) into {path}": "{n} file diekstrak ke {path}",
+	"Open link target": "Buka tujuan link",
 };

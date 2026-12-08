@@ -1,0 +1,8 @@
+MAILTO="owner@example.org"
+SHELL="/bin/bash"
+# WordPress cron
+*/5 * * * * /opt/cpanel/ea-php81/root/usr/bin/php -q /home/andi/public_html/wp-cron.php >/dev/null 2>&1
+0 3 * * * /usr/local/bin/ea-php83 /home/andi/app/artisan schedule:run
+15 2 * * 0 /home/andi/bin/backup.sh > /home/andi/logs/backup.log 2>&1
+30 4 * * * /usr/local/bin/php /home/andi2/other.php
+@daily /usr/local/cpanel/scripts/fix-something --user=andi

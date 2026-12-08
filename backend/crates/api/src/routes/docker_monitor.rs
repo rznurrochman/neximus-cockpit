@@ -2,6 +2,9 @@
 //! 5 s from cgroup v2 files and /proc/<pid>/net/dev (cheap: no Docker stats streams). Live snapshot (GET and a
 //! WebSocket), per-minute history (24 h) rolled into 15-minute averages (30 days), and Telegram alerts
 //! (sustained CPU/memory, restart loops, OOM) through notify's `container_resource` event.
+//! cgroup v1 hosts (RHEL 8 when the installer's switch to cgroup v2 was declined or not rebooted yet): CPU, memory,
+//! disk I/O and pids are unavailable (null, no CPU/RAM alerts, no history rows); network, restarts, uptime and OOM
+//! events still work, and the answer carries `metrics_unavailable` with the reason.
 use super::policy::PROJECT_LABEL;
 use crate::auth::{audit, CurrentUser, Feature};
 use crate::error::{AppError, AppResult};
@@ -143,9 +146,9 @@ fn cgroup_dir(id: &str) -> Option<String> {
     [format!("/sys/fs/cgroup/system.slice/docker-{id}.scope"), format!("/sys/fs/cgroup/docker/{id}")].into_iter().find(|d| std::path::Path::new(d).is_dir())
 }
 
-fn read_raw(id: &str, pid: Option<i64>, net_host: bool) -> Raw {
+fn read_raw(id: &str, pid: Option<i64>, net_host: bool, v2: bool) -> Raw {
     let mut r = Raw::default();
-    if let Some(d) = cgroup_dir(id) {
+    if let Some(d) = cgroup_dir(id).filter(|_| v2) {
         r.cpu_usec = read(&format!("{d}/cpu.stat")).and_then(|t| crate::routes::metrics::parse_cpu_stat(&t));
         r.cpu_limit = read(&format!("{d}/cpu.max")).and_then(|t| parse_cpu_max(&t));
         r.mem = read(&format!("{d}/memory.current")).and_then(|t| t.trim().parse().ok());
@@ -159,6 +162,37 @@ fn read_raw(id: &str, pid: Option<i64>, net_host: bool) -> Raw {
         }
     }
     r
+}
+
+/// Text of `metrics_unavailable` on a cgroup v1 host (frontend i18n key in i18n/id-platform-apps.ts).
+pub const CGROUP_V1_REASON: &str = "Container CPU, memory, disk and process figures need cgroup v2. This server runs cgroup v1: switch it to cgroup v2 (grubby --update-kernel=ALL --args=systemd.unified_cgroup_hierarchy=1, then reboot) to see them. Network, restarts and OOM alerts work meanwhile.";
+
+/// Unified hierarchy (`HostFacts::cgroup_v2`): /sys/fs/cgroup/cgroup.controllers exists. Hybrid hosts (v2 only
+/// mounted at /sys/fs/cgroup/unified) count as v1: Docker's controllers are on v1 there. The hierarchy cannot
+/// change without a reboot: probed once.
+fn cgroup_v2() -> bool {
+    static V2: OnceLock<bool> = OnceLock::new();
+    *V2.get_or_init(|| {
+        let v2 = std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+        if !v2 {
+            tracing::warn!("container monitor: cgroup v1 host, CPU/memory/disk/pids of containers are unavailable");
+        }
+        v2
+    })
+}
+
+/// None on cgroup v2 (the answer stays as before the port), the reason on v1.
+pub fn metrics_unavailable(v2: bool) -> Option<&'static str> {
+    (!v2).then_some(CGROUP_V1_REASON)
+}
+
+/// The cgroup figures of a container sample: the value on v2, null on v1 (not a misleading 0).
+fn v2_only(v2: bool, v: Value) -> Value {
+    if v2 {
+        v
+    } else {
+        Value::Null
+    }
 }
 
 fn host_cores() -> f64 {
@@ -375,7 +409,8 @@ pub fn spawn(state: AppState) {
         return;
     }
     tokio::spawn(sample_loop(state.clone()));
-    tokio::spawn(oom_events(state));
+    tokio::spawn(oom_events(state.clone()));
+    tokio::spawn(start_events(state));
 }
 
 async fn sample_loop(state: AppState) {
@@ -419,6 +454,7 @@ async fn sample(state: &AppState, s: &mut Sampler) -> AppResult<()> {
     let alerts = load_alerts(state).await;
     let cores = host_cores();
     let mem_total = host_mem();
+    let v2 = cgroup_v2();
 
     let mut entries = Vec::new();
     let mut seen = Vec::new();
@@ -457,7 +493,7 @@ async fn sample(state: &AppState, s: &mut Sampler) -> AppResult<()> {
         let ins = s.inspect.get(&id).cloned();
         let (pid, net_host) = ins.as_ref().map(|i| (i.pid, i.net_host)).unwrap_or((None, false));
         let id2 = id.clone();
-        let raw = tokio::task::spawn_blocking(move || read_raw(&id2, pid, net_host)).await.unwrap_or_default();
+        let raw = tokio::task::spawn_blocking(move || read_raw(&id2, pid, net_host, v2)).await.unwrap_or_default();
 
         // rates since the previous sample
         let at = Instant::now();
@@ -494,16 +530,20 @@ async fn sample(state: &AppState, s: &mut Sampler) -> AppResult<()> {
         let mon = json!({
             "id": id, "name": name, "stack": stack, "owner": owner, "state": c.state.as_ref().map(|s| s.to_string()).unwrap_or_else(|| "running".into()),
             "uptime_s": uptime, "restarts": ins.as_ref().map(|i| i.restart_count).unwrap_or(0),
-            "cpu_pct": r1(cpu), "cpu_limit_cores": raw.cpu_limit,
-            "mem_bytes": mem, "mem_limit_bytes": raw.mem_limit, "mem_pct": mem_pct.map(r1),
-            "disk_read_bps": dr, "disk_write_bps": dw,
+            "cpu_pct": v2_only(v2, json!(r1(cpu))), "cpu_limit_cores": raw.cpu_limit,
+            "mem_bytes": v2_only(v2, json!(mem)), "mem_limit_bytes": raw.mem_limit, "mem_pct": v2_only(v2, json!(mem_pct.map(r1))),
+            "disk_read_bps": v2_only(v2, json!(dr)), "disk_write_bps": v2_only(v2, json!(dw)),
             "net_rx_bps": net.map(|n| n.0), "net_tx_bps": net.map(|n| n.1), "net_host": net_host,
-            "pids": raw.pids.unwrap_or(0),
-            "spark": {"cpu": ring.iter().map(|x| r1(x.0)).collect::<Vec<_>>(), "mem": ring.iter().map(|x| x.1).collect::<Vec<_>>()},
+            "pids": v2_only(v2, json!(raw.pids.unwrap_or(0))),
+            "spark": if v2 { json!({"cpu": ring.iter().map(|x| r1(x.0)).collect::<Vec<_>>(), "mem": ring.iter().map(|x| x.1).collect::<Vec<_>>()}) } else { json!({"cpu": [], "mem": []}) },
         });
         entries.push(Entry { owner, mon });
 
-        // minute aggregation
+        // minute aggregation (cgroup v1: nothing to store, the figures are unknown)
+        if !v2 {
+            restart_alert(state, s, &alerts, &name, stack.as_deref(), now).await;
+            continue;
+        }
         let a = s.acc.entry(name.clone()).or_default();
         a.n += 1;
         a.cpu += cpu;
@@ -544,20 +584,8 @@ async fn sample(state: &AppState, s: &mut Sampler) -> AppResult<()> {
                     None => {}
                 }
             }
-            let window = alerts.defaults.restarts_window_min * 60;
-            let q = s.restarts.entry(name.clone()).or_default();
-            while q.front().is_some_and(|t| now - t > window) {
-                q.pop_front();
-            }
-            let n = q.len() as i64;
-            match s.restart_alert.entry(name.clone()).or_default().step(n >= alerts.defaults.restarts, now, 0) {
-                Some(Transition::Fire) => {
-                    crate::notify::container_resource(state, &format!("Restart berulang: {name}"), &format!("{n}× restart dalam {} menit{st}", alerts.defaults.restarts_window_min)).await
-                }
-                Some(Transition::Recover) => crate::notify::container_resource(state, &format!("Restart normal kembali: {name}"), &format!("tidak ada restart berulang lagi{st}")).await,
-                None => {}
-            }
         }
+        restart_alert(state, s, &alerts, &name, stack.as_deref(), now).await;
     }
 
     // forget containers that are gone
@@ -577,6 +605,27 @@ async fn sample(state: &AppState, s: &mut Sampler) -> AppResult<()> {
     *hub().latest.write() = Snapshot { time: now, cores, mem_total, entries };
     let _ = hub().tx.send(());
     Ok(())
+}
+
+/// Restart loops (from Docker's inspect data, so also on cgroup v1 hosts).
+async fn restart_alert(state: &AppState, s: &mut Sampler, alerts: &AlertSettings, name: &str, stack: Option<&str>, now: i64) {
+    if alerts.for_container(name).is_none() {
+        return;
+    }
+    let st = stack.map(|s| format!(" · stack {s}")).unwrap_or_default();
+    let window = alerts.defaults.restarts_window_min * 60;
+    let q = s.restarts.entry(name.to_string()).or_default();
+    while q.front().is_some_and(|t| now - t > window) {
+        q.pop_front();
+    }
+    let n = q.len() as i64;
+    match s.restart_alert.entry(name.to_string()).or_default().step(n >= alerts.defaults.restarts, now, 0) {
+        Some(Transition::Fire) => {
+            crate::notify::container_resource(state, &format!("Restart berulang: {name}"), &format!("{n}× restart dalam {} menit{st}", alerts.defaults.restarts_window_min)).await
+        }
+        Some(Transition::Recover) => crate::notify::container_resource(state, &format!("Restart normal kembali: {name}"), &format!("tidak ada restart berulang lagi{st}")).await,
+        None => {}
+    }
 }
 
 async fn write_minute(state: &AppState, t: i64, acc: HashMap<String, Acc>) {
@@ -650,6 +699,42 @@ async fn oom_events(state: AppState) {
     }
 }
 
+/// Security review X1: every start of a tenant's container (by the panel, by a restart policy, at boot) → the agent
+/// checks the bind mounts the kernel actually made and stops the container when one comes from outside the
+/// tenant's folders (a symlink swapped in between the panel's check and Docker's start).
+async fn start_events(state: AppState) {
+    let Some(docker) = state.docker.clone() else { return };
+    loop {
+        let mut filters = HashMap::new();
+        filters.insert("type".to_string(), vec!["container".to_string()]);
+        filters.insert("event".to_string(), vec!["start".to_string()]);
+        let mut events = docker.events(Some(bollard::query_parameters::EventsOptions { filters: Some(filters), ..Default::default() }));
+        while let Some(ev) = events.next().await {
+            let Ok(ev) = ev else { break };
+            let Some(actor) = ev.actor else { continue };
+            let id = actor.id.unwrap_or_default();
+            let attrs = actor.attributes.unwrap_or_default();
+            let name = attrs.get("name").cloned().unwrap_or_default();
+            if id.is_empty() || name.is_empty() {
+                continue;
+            }
+            let labels = serde_json::to_value(&attrs).unwrap_or(Value::Null);
+            let Ok(owners) = crate::routes::docker::load_owners(&state).await else { continue };
+            let owner = owners.owner_of(&labels, &name);
+            let Ok(Some(tenant)) = crate::routes::docker::tenant_owner(&state, owner.as_deref()).await else { continue };
+            if let Err(e) = state.agent.call("docker-monitor", cockpit_proto::Op::DockerMountsVerify { owner: tenant.clone(), container: id.clone() }).await {
+                tracing::warn!("container {name}: {}", e.message);
+                if e.status != axum::http::StatusCode::UNPROCESSABLE_ENTITY {
+                    continue;
+                }
+                crate::auth::audit(&state, None, "docker.container.bind_violation", &name, &e.message, "").await;
+                crate::notify::container_resource(&state, &format!("Keamanan: {name} dihentikan"), &e.message).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
 // ---------------------------------------------------------------- answers
 
 /// containers, cpu, mem, disk read, disk write, net rx, net tx
@@ -697,13 +782,17 @@ fn answer_for(user: &CurrentUser, shared: &SharedScope) -> Value {
         })
         .map(|e| &e.mon)
         .collect();
-    json!({
+    let mut v = json!({
         "interval": INTERVAL_SECS,
         "time": snap.time,
         "host": {"cores": snap.cores, "mem_total": snap.mem_total},
         "containers": mons,
         "stacks": stack_totals(&mons),
-    })
+    });
+    if let Some(r) = metrics_unavailable(cgroup_v2()) {
+        v["metrics_unavailable"] = json!(r);
+    }
+    v
 }
 
 async fn snapshot(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
@@ -774,6 +863,25 @@ mod tests {
         let io = "8:0 rbytes=77824 wbytes=16384 rios=13 wios=2 dbytes=0 dios=0\n259:0 rbytes=100 wbytes=4 rios=1 wios=1 dbytes=0 dios=0\n";
         assert_eq!(parse_io_stat(io), (77924, 16388));
         assert_eq!(parse_io_stat(""), (0, 0));
+    }
+
+    #[test]
+    fn cgroup_v1_fallback() {
+        // v2: the answer keeps its shape (no extra field), the figures are the values
+        assert_eq!(metrics_unavailable(true), None);
+        assert_eq!(v2_only(true, json!(12.5)), json!(12.5));
+        assert_eq!(v2_only(true, json!(0)), json!(0));
+        // v1: a reason for the UI and null figures (never a misleading 0)
+        assert!(metrics_unavailable(false).is_some_and(|r| r.contains("cgroup v2")));
+        assert_eq!(v2_only(false, json!(0)), Value::Null);
+        // nothing is read from the cgroup tree on v1, even when a v2-looking folder exists (hybrid layout)
+        let r = read_raw("0000000000000000000000000000000000000000000000000000000000000000", None, true, false);
+        assert!(r.cpu_usec.is_none() && r.mem.is_none() && r.pids.is_none() && r.io.is_none() && r.net.is_none());
+        // stack totals of v1 samples: null figures count as 0, network still sums
+        let a = json!({"stack": "s", "cpu_pct": null, "mem_bytes": null, "disk_read_bps": null, "disk_write_bps": null, "net_rx_bps": 3.0, "net_tx_bps": 1.0});
+        let t = stack_totals(&[&a]);
+        assert_eq!(t[0]["cpu_pct"], 0.0);
+        assert_eq!(t[0]["net_rx_bps"], 3.0);
     }
 
     #[test]

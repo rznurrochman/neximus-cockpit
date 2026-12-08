@@ -1,6 +1,8 @@
 //! Mail on aaPanel's mail_sys layout: postfix and dovecot read domains, mailboxes and aliases from a SQLite file
-//! (postfixadmin.db); mail lives in <vmail>/<domain>/<local>/ owned by the vmail user. Passwords: MD5-CRYPT
-//! ($1$, dovecot's default_pass_scheme there), made by `openssl passwd -1 -stdin`.
+//! (postfixadmin.db); mail lives in <vmail>/<domain>/<local>/ owned by the vmail user. Passwords: new ones are
+//! SHA512-CRYPT with dovecot's scheme prefix (`{SHA512-CRYPT}$6$...`, `openssl passwd -6 -stdin`, security review
+//! L4); hashes without a prefix are MD5-CRYPT (`$1$`, dovecot's default_pass_scheme there: aaPanel's and older
+//! panel releases') and keep working until the password is changed.
 use crate::cmd::cmd;
 use crate::config;
 use crate::fsx;
@@ -26,7 +28,8 @@ fn e(err: sqlx::Error) -> String {
     format!("Mail database: {err}")
 }
 
-/// vmail uid/gid: from dovecot's user_query ("150 AS uid, 8 AS gid"), else the owner of the vmail folder.
+/// vmail uid/gid: from dovecot's user query ("150 AS uid, 8 AS gid": dovecot-sql.conf.ext with Dovecot 2.3,
+/// `userdb sql { query = ... }` in dovecot.conf with 2.4), else the owner of the vmail folder.
 pub fn parse_vmail_ids(sql_conf: &str) -> Option<(u32, u32)> {
     let low = sql_conf.to_ascii_lowercase();
     let find = |key: &str| -> Option<u32> {
@@ -39,12 +42,43 @@ pub fn parse_vmail_ids(sql_conf: &str) -> Option<(u32, u32)> {
 }
 
 fn vmail_ids() -> (u32, u32) {
-    let conf = std::fs::read_to_string("/etc/dovecot/dovecot-sql.conf.ext").unwrap_or_default();
-    if let Some(ids) = parse_vmail_ids(&conf) {
-        return ids;
+    for f in ["/etc/dovecot/dovecot-sql.conf.ext", "/etc/dovecot/dovecot.conf"] {
+        let conf = std::fs::read_to_string(f).unwrap_or_default();
+        if let Some(ids) = parse_vmail_ids(&conf) {
+            return ids;
+        }
     }
     let dir = config::load().vmail_dir;
-    std::fs::metadata(dir).map(|m| (m.uid(), m.gid())).unwrap_or((150, 8))
+    // the mail group is gid 8 on Debian, 12 on RHEL and Arch: by name
+    let mail_gid = crate::sys::group_gid(crate::sys::platform().mail_group()).unwrap_or(8);
+    std::fs::metadata(dir).map(|m| (m.uid(), m.gid())).unwrap_or((150, mail_gid))
+}
+
+/// `dovecot --version` ("2.3.16 (7e2e900c1a)", "2.4.5 (0cbb641e3e)") → (major, minor).
+pub fn parse_dovecot_version(out: &str) -> Option<(u32, u32)> {
+    let v = out.split_whitespace().next()?;
+    let mut it = v.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    Some((major, minor))
+}
+
+/// Dovecot 2.4 or later (Arch): renamed settings (ssl_server_cert_file, `listen`, boolean lists), no
+/// dovecot-sql.conf.ext. Unknown (not installed, no answer) = 2.3, the layout of every other family.
+pub async fn dovecot24() -> bool {
+    match cmd("dovecot").arg("--version").timeout(30).output().await {
+        Ok(o) if o.ok() => parse_dovecot_version(&o.stdout).is_some_and(|v| v >= (2, 4)),
+        _ => false,
+    }
+}
+
+/// conf.d/99-cockpit-ssl.conf: the certificate dovecot serves (2.3: `ssl_cert = <file`, 2.4: file names).
+pub fn ssl_dropin(cert: &str, key: &str, dovecot24: bool) -> String {
+    if dovecot24 {
+        format!("# Managed by Neximus Cockpit\nssl_server_cert_file = {cert}\nssl_server_key_file = {key}\n")
+    } else {
+        format!("# Managed by Neximus Cockpit\nssl_cert = <{cert}\nssl_key = <{key}\n")
+    }
 }
 
 fn maildir_path(domain: &str, local: &str) -> PathBuf {
@@ -166,11 +200,22 @@ pub async fn domain_delete(domain: &str) -> R<Value> {
     Ok(json!({ "deleted": domain }))
 }
 
-async fn md5_crypt(password: &str) -> R<String> {
-    let h = cmd("openssl").args(["passwd", "-1", "-stdin"]).stdin(format!("{password}\n")).ok().await?;
-    let h = h.trim().to_string();
-    cockpit_proto::validate::crypt_hash(&h)?;
-    Ok(h)
+/// Dovecot's scheme prefix for SHA512-CRYPT hashes (the default scheme of the passdb stays MD5-CRYPT for old ones).
+pub const SHA512_PREFIX: &str = "{SHA512-CRYPT}";
+
+/// The stored form of a `$6$` hash (checked, prefixed).
+pub fn stored_sha512(h: &str) -> R<String> {
+    let h = h.trim();
+    if !h.starts_with("$6$") {
+        return Err("openssl did not make a SHA512-CRYPT hash.".into());
+    }
+    cockpit_proto::validate::crypt_hash(h)?;
+    Ok(format!("{SHA512_PREFIX}{h}"))
+}
+
+async fn sha512_crypt(password: &str) -> R<String> {
+    let h = cmd("openssl").args(["passwd", "-6", "-stdin"]).stdin(format!("{password}\n")).ok().await?;
+    stored_sha512(&h)
 }
 
 async fn domain_exists(c: &mut SqliteConnection, domain: &str) -> R<()> {
@@ -188,7 +233,7 @@ pub async fn mailbox_upsert(address: &str, password: Option<&str>, full_name: &s
     domain_exists(&mut c, domain).await?;
     let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mailbox WHERE username = ?").bind(&address).fetch_one(&mut c).await.map_err(e)?;
     let hash = match password {
-        Some(p) => Some(md5_crypt(p).await?),
+        Some(p) => Some(sha512_crypt(p).await?),
         None => None,
     };
     if exists == 0 {
@@ -214,6 +259,8 @@ pub async fn mailbox_upsert(address: &str, password: Option<&str>, full_name: &s
             fsx::ensure_dir(parent, 0o700, Some((uid, gid))).map_err(|er| er.to_string())?;
         }
         fsx::ensure_dir(&d, 0o700, Some((uid, gid))).map_err(|er| er.to_string())?;
+        // SELinux (RHEL): the Maildir must be mail_spool_t for dovecot (no-op elsewhere)
+        crate::selinux::relabel(&d).await;
     } else {
         sqlx::query("UPDATE mailbox SET full_name = ?, quota = ?, active = ?, modified = datetime('now','localtime') WHERE username = ?")
             .bind(full_name)
@@ -278,7 +325,7 @@ pub async fn set_cert(cert: &str, letsencrypt: bool) -> R<Value> {
     cmd("postconf").arg("-e").arg(format!("smtpd_tls_cert_file={c}")).arg(format!("smtpd_tls_key_file={k}")).ok().await?;
     let drop_in = Path::new("/etc/dovecot/conf.d/99-cockpit-ssl.conf");
     let old = fsx::read_opt(drop_in);
-    fsx::write_atomic(drop_in, format!("# Managed by Neximus Cockpit\nssl_cert = <{c}\nssl_key = <{k}\n").as_bytes(), 0o644, Some((0, 0))).map_err(|er| er.to_string())?;
+    fsx::write_atomic(drop_in, ssl_dropin(&c, &k, dovecot24().await).as_bytes(), 0o644, Some((0, 0))).map_err(|er| er.to_string())?;
     let t = cmd("doveconf").arg("-n").output().await?;
     if !t.ok() {
         match old {
@@ -300,10 +347,40 @@ pub async fn set_cert(cert: &str, letsencrypt: bool) -> R<Value> {
 mod tests {
     use super::*;
 
+    /// security review L4: new hashes are SHA512-CRYPT with dovecot's prefix, made by the real openssl.
+    #[tokio::test]
+    async fn new_passwords_are_sha512_crypt() {
+        let h = sha512_crypt("s3cret pass").await.unwrap();
+        assert!(h.starts_with("{SHA512-CRYPT}$6$"), "{h}");
+        // the hash verifies with the system's crypt (python's crypt module is gone in 3.13: openssl again)
+        let raw = h.strip_prefix(SHA512_PREFIX).unwrap();
+        let salt = raw.split('$').nth(2).unwrap();
+        let again = cmd("openssl").args(["passwd", "-6", "-salt", salt, "-stdin"]).stdin("s3cret pass\n").ok().await.unwrap();
+        assert_eq!(again.trim(), raw);
+        assert!(stored_sha512("$1$abcdefgh$abcdefghijklmnopqrstuv").is_err());
+    }
+
     #[test]
     fn vmail_ids_from_dovecot() {
         let q = "user_query = SELECT '/www/vmail/%d/%n' as home, 'maildir:/www/vmail/%d/%n' as mail, 150 AS uid, 8 AS gid, 'maildir:storage=' || quota AS quota FROM mailbox";
         assert_eq!(parse_vmail_ids(q), Some((150, 8)));
         assert_eq!(parse_vmail_ids("nothing"), None);
+        // Dovecot 2.4 (Arch): the userdb block of dovecot.conf, mail gid 12
+        let conf24 = "userdb sql {\n  query = SELECT 150 AS uid, 12 AS gid, CASE WHEN quota > 0 THEN quota ELSE 'unlimited' END AS quota_storage_size FROM mailbox WHERE username = '%{user}' AND active = 1\n}\n";
+        assert_eq!(parse_vmail_ids(conf24), Some((150, 12)));
+    }
+
+    #[test]
+    fn dovecot_versions_and_ssl_dropin() {
+        assert_eq!(parse_dovecot_version("2.3.16 (7e2e900c1a)\n"), Some((2, 3)));
+        assert_eq!(parse_dovecot_version("2.4.5 (0cbb641e3e)"), Some((2, 4)));
+        assert_eq!(parse_dovecot_version("2.4.0"), Some((2, 4)));
+        assert_eq!(parse_dovecot_version(""), None);
+        assert!(parse_dovecot_version("2.4.5").unwrap() >= (2, 4));
+        assert!(parse_dovecot_version("2.3.21").unwrap() < (2, 4));
+        // Debian / RHEL (2.3): byte-for-byte the drop-in written before the port
+        assert_eq!(ssl_dropin("/c.pem", "/k.pem", false), "# Managed by Neximus Cockpit\nssl_cert = </c.pem\nssl_key = </k.pem\n");
+        let d = ssl_dropin("/c.pem", "/k.pem", true);
+        assert!(d.contains("ssl_server_cert_file = /c.pem\n") && d.contains("ssl_server_key_file = /k.pem\n") && !d.contains('<'));
     }
 }

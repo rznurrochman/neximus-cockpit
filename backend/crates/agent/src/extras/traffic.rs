@@ -1,6 +1,6 @@
 //! Traffic statistics from the nginx access logs of every site and proxy (/var/log/nginx/cockpit/<name>.access.log,
 //! "combined" format). Each call reads what was appended since the previous one: offsets (with the file's inode, so
-//! a rotation is noticed) are kept in /var/lib/cockpit/traffic-offsets.json. When a log was rotated, the rest of the
+//! a rotation is noticed) are kept in /var/lib/neximus/traffic-offsets.json. When a log was rotated, the rest of the
 //! old file (now `<name>.access.log.1`) is read first. A line without its trailing newline is left for next time.
 //!
 //! F13: lines may carry `$request_time` after the user agent (log format `cockpit_access`); old lines without it
@@ -17,13 +17,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const LOG_DIR: &str = cockpit_proto::render::LOG_DIR;
-pub const STATE_FILE: &str = "/var/lib/cockpit/traffic-offsets.json";
+pub const STATE_FILE: &str = "/var/lib/neximus/traffic-offsets.json";
 /// Most bytes read from one file per call (the rest waits for the next call).
 pub const MAX_READ: u64 = 50 * 1024 * 1024;
 /// Entries kept per counts map in the answer.
 pub const TOP: usize = 200;
 const SUFFIX: &str = ".access.log";
-pub const SALT_FILE: &str = "/var/lib/cockpit/traffic-salt";
+pub const SALT_FILE: &str = "/var/lib/neximus/traffic-salt";
 /// Response-time samples kept per site and minute (for the p95).
 const RT_SAMPLES: usize = 5000;
 

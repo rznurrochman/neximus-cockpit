@@ -24,7 +24,7 @@ impl AgentClient {
     async fn connect(&self) -> AppResult<UnixStream> {
         UnixStream::connect(&self.socket)
             .await
-            .map_err(|e| AppError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("The Cockpit agent is not reachable ({}): {e}. Is cockpit-agent running?", self.socket.display())))
+            .map_err(|e| AppError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("The Cockpit agent is not reachable ({}): {e}. Is neximus-agent running?", self.socket.display())))
     }
 
     /// Run an op; its result data.

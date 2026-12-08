@@ -1,5 +1,5 @@
 //! Backups of sites (files), databases (dumps, in databases.rs) and stacks (compose folder), on demand or on a
-//! schedule with a number of copies to keep. Archives live in /var/lib/cockpit/backups/<dir>/.
+//! schedule with a number of copies to keep. Archives live in /var/lib/neximus/backups/<dir>/.
 use crate::access::{self, Kind, Level};
 use crate::auth::{self, CurrentUser, Feature};
 use crate::error::{AppError, AppResult, Check};

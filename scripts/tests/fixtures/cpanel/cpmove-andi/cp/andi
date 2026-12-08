@@ -1,0 +1,13 @@
+BWLIMIT=unlimited
+CONTACTEMAIL=owner@example.org
+DNS=example.com
+DNS1=example.net
+DNS2=example.org
+FEATURELIST=default
+IP=203.0.113.10
+MAXPOP=unlimited
+MAXSQL=unlimited
+OWNER=root
+PLAN=default
+RS=jupiter
+STARTDATE=1600000000

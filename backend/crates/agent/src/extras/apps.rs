@@ -114,7 +114,7 @@ fn is_fresh(p: &Path) -> bool {
 
 /// Private temp folder for downloads (root only).
 fn temp_dir() -> R<PathBuf> {
-    let d = std::env::temp_dir().join(format!("cockpit-app-{}", random(6).iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    let d = std::env::temp_dir().join(format!("neximus-dl-{}", random(6).iter().map(|b| format!("{b:02x}")).collect::<String>()));
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     Ok(d)
@@ -138,8 +138,8 @@ fn php_cli() -> R<PathBuf> {
         p(a).cmp(&p(b))
     });
     for v in versions.iter().rev() {
-        let p = PathBuf::from(format!("/usr/bin/php{v}"));
-        if p.is_file() {
+        // the host's PHP layout: Debian /usr/bin/php<v>, Remi /opt/remi/php<XY>/root/usr/bin/php, Arch php(-legacy)
+        if let Some(p) = crate::php::cli_of(v).map(PathBuf::from).filter(|p| p.is_file()) {
             return Ok(p);
         }
     }

@@ -466,10 +466,10 @@ pub async fn execute(state: &AppState, user: &CurrentUser, action: &Action) -> R
             admin_only(user)?;
             let v = state.agent.call(&user.username, cockpit_proto::Op::BotIpBlock { target: target.clone(), block: *block }).await.map_err(|e| e.message)?;
             if *block {
-                let how = if v["ufw"].is_string() { "firewall (ufw)" } else { "fail2ban" };
+                let how = block_how(&v);
                 format!("✅ {} diblokir lewat {how}.", html(target))
             } else {
-                let found = v["ufw"] == json!("removed") || v["fail2ban"] == json!("unbanned");
+                let found = v["ufw"] == json!("removed") || v["firewall"] == json!("removed") || v["fail2ban"] == json!("unbanned");
                 if found {
                     format!("✅ Blokir {} dibuka.", html(target))
                 } else {
@@ -650,7 +650,7 @@ async fn status_text(state: &AppState, user: &CurrentUser) -> String {
             let disk = st.disks.iter().find(|d| d.mount == "/").or(st.disks.first()).map(|d| pct(d.pct)).unwrap_or_else(|| "-".into());
             lines.push(format!("CPU {} · RAM {} · Disk {} · Load {:.2}", pct(st.cpu.pct), pct(st.mem.pct), disk, st.load[0]));
         }
-        let names: Vec<String> = ["nginx", "mariadb", "docker", "postfix", "dovecot", "rspamd", "pure-ftpd", "cockpit-webmail"].iter().map(|s| s.to_string()).collect();
+        let names: Vec<String> = ["nginx", "mariadb", "docker", "postfix", "dovecot", "rspamd", "pure-ftpd", "neximus-webmail"].iter().map(|s| s.to_string()).collect();
         if let Ok(v) = state.agent.call("telegram", cockpit_proto::Op::ServiceStatus { services: names }).await {
             let down: Vec<String> = v
                 .as_array()
@@ -1214,6 +1214,31 @@ async fn scheduler(state: AppState) {
     }
 }
 
+/// How an IP block went in: "firewall (ufw)" (ufw answers `ufw`), "firewall (firewalld)" (RHEL answers `firewall` +
+/// `backend`), else "fail2ban".
+fn block_how(v: &Value) -> String {
+    if v["ufw"].is_string() {
+        "firewall (ufw)".into()
+    } else if v["firewall"].is_string() {
+        format!("firewall ({})", v["backend"].as_str().unwrap_or("firewalld"))
+    } else {
+        "fail2ban".into()
+    }
+}
+
 #[cfg(test)]
 #[path = "tgbot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod block_text_tests {
+    use super::*;
+
+    #[test]
+    fn block_backend_names() {
+        assert_eq!(block_how(&json!({ "target": "203.0.113.7", "ufw": "blocked", "fail2ban": null })), "firewall (ufw)");
+        assert_eq!(block_how(&json!({ "target": "203.0.113.7", "firewall": "blocked", "backend": "firewalld", "fail2ban": null })), "firewall (firewalld)");
+        assert_eq!(block_how(&json!({ "target": "203.0.113.7", "ufw": null, "fail2ban": "banned" })), "fail2ban");
+        assert_eq!(block_how(&json!({ "target": "203.0.113.7", "firewall": null, "backend": "firewalld", "fail2ban": "banned" })), "fail2ban");
+    }
+}

@@ -4,7 +4,7 @@
 //! - the light WAF: nginx-native rules (maps on URI/args/user agent, rate limit, IP allow/deny), almost free;
 //! - ModSecurity v3 + OWASP CRS (optional, needs the dynamic module built by `Component::Modsecurity`).
 //!
-//! Blocks are logged to /var/log/nginx/cockpit/waf.log; Fail2ban's `cockpit-waf` jail bans repeat offenders.
+//! Blocks are logged to /var/log/nginx/cockpit/waf.log; Fail2ban's `neximus-waf` jail bans repeat offenders.
 use crate::validate::{self, V};
 use serde::{Deserialize, Serialize};
 
@@ -126,7 +126,106 @@ impl WafGlobal {
 }
 
 /// Jails the panel manages (filters written by the agent where the distro has none).
-pub const F2B_JAILS: &[&str] = &["sshd", "cockpit-panel", "cockpit-waf", "nginx-limit-req", "nginx-botsearch", "pure-ftpd", "postfix", "dovecot", "recidive"];
+pub const F2B_JAILS: &[&str] = &["sshd", "neximus-panel", "neximus-waf", "nginx-limit-req", "nginx-botsearch", "pure-ftpd", "postfix", "dovecot", "recidive"];
+
+/// A jail name as settings saved before release 0.2 spell it ("cockpit-panel", "cockpit-waf") → today's name.
+pub fn f2b_jail_name(name: &str) -> &str {
+    match name {
+        "cockpit-panel" => "neximus-panel",
+        "cockpit-waf" => "neximus-waf",
+        other => other,
+    }
+}
+
+/// What Fail2ban needs per platform family (docs/PLATFORMS.md): how bans reach the firewall and which packages the
+/// journal backend and the ban action need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct F2bPlatform {
+    /// `[DEFAULT] banaction` / `banaction_allports` written to the panel's jail file. None: the distribution's default
+    /// (Debian/Ubuntu, unchanged since before the port).
+    /// - RHEL: firewalld rich rules, the same actions as `fail2ban-firewalld`'s jail.d/00-firewalld.conf. They live in
+    ///   firewalld's runtime configuration only, the panel never runs `firewall-cmd --reload` (which would drop them)
+    ///   and its Firewall page lists the permanent configuration, so bans never show up there. The ipset actions are
+    ///   not used: they go through firewalld's deprecated direct (iptables) interface.
+    /// - Arch: nftables (table `f2b-table`, separate from ufw's rules; a drop in either table wins). The ufw action
+    ///   would add persistent rules to the list the panel's Firewall page numbers and deletes by number.
+    pub banaction: Option<(&'static str, &'static str)>,
+    /// package of the Python systemd bindings (the journal backend of the sshd, panel, mail and FTP jails)
+    pub journal_pkg: &'static str,
+    /// a command the ban action needs and the package that has it (Arch: `nft` from nftables)
+    pub action_tool: Option<(&'static str, &'static str)>,
+    /// read the effective `logtarget` (fail2ban.conf + fail2ban.d) for the recidive jail. Debian: always
+    /// /var/log/fail2ban.log, as before the port.
+    pub detect_logtarget: bool,
+}
+
+pub fn f2b_platform(p: &crate::platform::Platform) -> F2bPlatform {
+    use crate::platform::Family;
+    match p.family {
+        Family::Debian => F2bPlatform { banaction: None, journal_pkg: "python3-systemd", action_tool: None, detect_logtarget: false },
+        Family::Rhel => F2bPlatform {
+            banaction: Some(("firewallcmd-rich-rules", "firewallcmd-rich-rules")),
+            journal_pkg: "python3-systemd",
+            action_tool: None,
+            detect_logtarget: true,
+        },
+        Family::Arch => F2bPlatform {
+            banaction: Some(("nftables-multiport", "nftables-allports")),
+            journal_pkg: "python-systemd",
+            action_tool: Some(("nft", "nftables")),
+            detect_logtarget: true,
+        },
+    }
+}
+
+/// Where Fail2ban writes its own log (what the recidive jail reads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum F2bLog {
+    File(String),
+    /// SYSTEMD-JOURNAL, SYSLOG, STDOUT/STDERR (under systemd): the journal of fail2ban.service
+    Journal,
+}
+
+pub const F2B_DEFAULT_LOG: &str = "/var/log/fail2ban.log";
+
+/// The effective `logtarget` from fail2ban's configuration texts in reading order (fail2ban.conf, fail2ban.d/*.conf,
+/// fail2ban.local, fail2ban.d/*.local), as fail2ban's config parser sees it: `[Definition]` wins over `[DEFAULT]`, a
+/// later file over an earlier one. None: not set.
+pub fn f2b_logtarget(texts: &[&str]) -> Option<String> {
+    let (mut default, mut definition) = (None, None);
+    for t in texts {
+        let mut section = String::new();
+        for line in t.lines() {
+            let l = line.trim();
+            if l.starts_with('#') || l.starts_with(';') || l.is_empty() {
+                continue;
+            }
+            if l.starts_with('[') && l.ends_with(']') {
+                section = l[1..l.len() - 1].trim().to_string();
+                continue;
+            }
+            let Some((k, v)) = l.split_once('=') else { continue };
+            if k.trim() != "logtarget" {
+                continue;
+            }
+            match section.as_str() {
+                "DEFAULT" => default = Some(v.trim().to_string()),
+                "Definition" => definition = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    definition.or(default)
+}
+
+/// A `logtarget` value → where the recidive jail reads (default: /var/log/fail2ban.log).
+pub fn f2b_log(logtarget: Option<&str>) -> F2bLog {
+    match logtarget.map(str::trim) {
+        None | Some("") => F2bLog::File(F2B_DEFAULT_LOG.into()),
+        Some(t) if t.starts_with('/') => F2bLog::File(t.split_whitespace().next().unwrap_or(t).to_string()),
+        Some(_) => F2bLog::Journal,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct F2bJail {
@@ -154,7 +253,7 @@ pub struct F2bSettings {
 
 impl Default for F2bSettings {
     fn default() -> Self {
-        let on = ["sshd", "cockpit-panel", "cockpit-waf", "nginx-limit-req", "pure-ftpd", "postfix", "dovecot", "recidive"];
+        let on = ["sshd", "neximus-panel", "neximus-waf", "nginx-limit-req", "pure-ftpd", "postfix", "dovecot", "recidive"];
         F2bSettings {
             bantime: 3600,
             findtime: 600,
@@ -210,4 +309,49 @@ pub struct AppDb {
 
 fn localhost() -> String {
     "localhost".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{Family, Platform};
+
+    #[test]
+    fn f2b_per_family() {
+        let d = f2b_platform(&Platform::generic(Family::Debian));
+        // Debian/Ubuntu: nothing new in the jail file (the distribution's banaction, the file log)
+        assert_eq!(d.banaction, None);
+        assert_eq!(d.journal_pkg, "python3-systemd");
+        assert!(!d.detect_logtarget && d.action_tool.is_none());
+        let r = f2b_platform(&Platform::generic(Family::Rhel));
+        assert_eq!(r.banaction, Some(("firewallcmd-rich-rules", "firewallcmd-rich-rules")));
+        assert_eq!(r.journal_pkg, "python3-systemd");
+        assert!(r.detect_logtarget && r.action_tool.is_none());
+        let a = f2b_platform(&Platform::generic(Family::Arch));
+        assert_eq!(a.banaction, Some(("nftables-multiport", "nftables-allports")));
+        assert_eq!(a.journal_pkg, "python-systemd");
+        assert_eq!(a.action_tool, Some(("nft", "nftables")));
+    }
+
+    #[test]
+    fn logtarget() {
+        // fail2ban.conf of EPEL 9 / Arch (the relevant lines)
+        let conf = "[DEFAULT]\n# Option: logtarget\n#   Values: [ STDOUT | STDERR | SYSLOG | SYSOUT | SYSTEMD-JOURNAL | FILE ]  Default: STDERR\nloglevel = INFO\nlogtarget = /var/log/fail2ban.log\nsyslogsocket = auto\n[Definition]\n";
+        // upstream (EPEL 9, Arch) ships it in [DEFAULT], which [Definition] inherits
+        assert_eq!(f2b_logtarget(&[conf]).as_deref(), Some("/var/log/fail2ban.log"));
+        assert_eq!(f2b_log(None), F2bLog::File("/var/log/fail2ban.log".into()));
+        // [Definition] wins over [DEFAULT], in a later file too
+        assert_eq!(f2b_logtarget(&["[Definition]\nlogtarget = STDOUT\n[DEFAULT]\nlogtarget = /x.log\n"]).as_deref(), Some("STDOUT"));
+        let def = "[Definition]\nloglevel = INFO\nlogtarget = /var/log/fail2ban.log\n";
+        assert_eq!(f2b_logtarget(&[def]).as_deref(), Some("/var/log/fail2ban.log"));
+        // a later file (fail2ban.d/*.local) wins
+        let local = "# admin\n[Definition]\nlogtarget = SYSTEMD-JOURNAL\n";
+        let t = f2b_logtarget(&[def, local]);
+        assert_eq!(t.as_deref(), Some("SYSTEMD-JOURNAL"));
+        assert_eq!(f2b_log(t.as_deref()), F2bLog::Journal);
+        assert_eq!(f2b_log(Some("SYSLOG")), F2bLog::Journal);
+        assert_eq!(f2b_log(Some("/var/log/f2b.log")), F2bLog::File("/var/log/f2b.log".into()));
+        // other sections are ignored
+        assert_eq!(f2b_logtarget(&["[Thread]\nlogtarget = STDOUT\n"]), None);
+    }
 }

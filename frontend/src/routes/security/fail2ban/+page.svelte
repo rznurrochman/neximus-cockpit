@@ -3,9 +3,9 @@
 	import { runBulk } from '#lib/bulk.svelte.ts';
 	import { t } from '#lib/i18n.svelte.ts';
 	import { onMount } from 'svelte';
-	import { api } from '#lib/api.ts';
+	import { api, platformInfo } from '#lib/api.ts';
 	import { toasts, dialogs, runJob } from '#lib/ui.svelte.ts';
-	import { F2B_JAILS, type Fail2ban, type F2bSettings, type F2bJail } from '#lib/types.ts';
+	import { F2B_JAILS, type Fail2ban, type F2bSettings, type F2bJail, type PlatformFamily } from '#lib/types.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Loading from '#lib/components/Loading.svelte';
 	import Toggle from '#lib/components/Toggle.svelte';
@@ -22,8 +22,8 @@
 
 	const jailInfo: Record<string, string> = {
 		sshd: t('SSH logins'),
-		'cockpit-panel': t('Failed logins to this panel'),
-		'cockpit-waf': t('IPs the WAF keeps blocking'),
+		'neximus-panel': t('Failed logins to this panel'),
+		'neximus-waf': t('IPs the WAF keeps blocking'),
 		'nginx-limit-req': t('IPs hitting rate limits'),
 		'nginx-botsearch': t('Bots probing for admin pages and exploits'),
 		'pure-ftpd': t('FTP logins'),
@@ -45,7 +45,21 @@
 			toasts.error(e);
 		}
 	}
-	onMount(load);
+	// where bans go (agent security.rs / proto f2b_platform): Debian keeps the distribution's banaction
+	let family = $state<PlatformFamily>('debian');
+	onMount(() => {
+		load();
+		platformInfo()
+			.then((p) => (family = p.family))
+			.catch(() => {});
+	});
+	const banBackend = $derived(
+		family === 'rhel'
+			? t('Bans are firewalld rich rules (runtime only): they are not listed on the Firewall page and a firewall change from the panel keeps them.')
+			: family === 'arch'
+				? t('Bans are nftables rules (table f2b-table, next to ufw): they are not listed on the Firewall page.')
+				: ''
+	);
 
 	async function save() {
 		if (!s) return;
@@ -138,7 +152,10 @@
 		</Empty>
 	</div>
 {:else if s}
-	<div class="mb-3"><span class="pill pill-dot {st.running ? 'pill-green' : 'pill-red'}">{st.running ? t('Running') : t('Not running')}</span></div>
+	<div class="mb-3 flex flex-wrap items-center gap-3">
+		<span class="pill pill-dot {st.running ? 'pill-green' : 'pill-red'}">{st.running ? t('Running') : t('Not running')}</span>
+		{#if banBackend}<span class="text-[12px] muted">{banBackend}</span>{/if}
+	</div>
 
 	<div class="mb-3 grid gap-3 lg:grid-cols-3">
 		<div class="card lg:col-span-1">

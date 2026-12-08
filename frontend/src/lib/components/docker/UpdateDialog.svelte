@@ -101,7 +101,7 @@
 					</li>
 				{/each}
 			</ul>
-			<Toggle bind:checked={backup} label={t('Back up named volumes first')} hint={t('Archives the volumes to /var/lib/cockpit/backups/image-updates (kept 14 days) before pulling. Slower for large volumes.')} />
+			<Toggle bind:checked={backup} label={t('Back up named volumes first')} hint={t('Archives the volumes to /var/lib/neximus/backups/image-updates (kept 14 days) before pulling. Slower for large volumes.')} />
 		{/if}
 	</div>
 	{#snippet footer()}

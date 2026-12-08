@@ -105,6 +105,13 @@
 
 <PageHeader title={t('Monitor')} subtitle={mon ? t('Live resources of every container · every {s} s', { s: mon.interval || 5 }) : ''} />
 
+{#if mon?.metrics_unavailable}
+	<div class="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-[13px] text-amber-800 dark:text-amber-200">
+		<div class="font-medium">{t('Container metrics unavailable')}</div>
+		<div>{t(mon.metrics_unavailable)}</div>
+	</div>
+{/if}
+
 <!-- summary strip -->
 <div class="mb-4 grid grid-cols-2 gap-3 md:grid-cols-5">
 	<div class="card p-3">

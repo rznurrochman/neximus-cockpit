@@ -4,9 +4,9 @@
 	import { t, i18n } from '#lib/i18n.svelte.ts';
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { api } from '#lib/api.ts';
+	import { api, platformInfo } from '#lib/api.ts';
 	import { toasts, dialogs, runJob } from '#lib/ui.svelte.ts';
-	import type { WafOverview, WafGlobal, WafEvent } from '#lib/types.ts';
+	import type { WafOverview, WafGlobal, WafEvent, ModsecStatus, PlatformFamily } from '#lib/types.ts';
 	import { date } from '#lib/format.ts';
 	import PageHeader from '#lib/components/PageHeader.svelte';
 	import Loading from '#lib/components/Loading.svelte';
@@ -23,6 +23,10 @@
 	let busy = $state(false);
 	let events = $state<WafEvent[] | null>(null);
 	let siteFilter = $state(page.url.searchParams.get('site') ?? '');
+	// RHEL/Arch answers (agent security.rs): where the module comes from, nginx version lock, not available (EL10)
+	type ModsecPlatform = ModsecStatus & { source?: 'build' | 'package'; held?: boolean; available?: boolean; unavailable_reason?: string };
+	let family = $state<PlatformFamily>('debian');
+	const ms = $derived(ov?.modsecurity as ModsecPlatform | undefined);
 
 	async function load() {
 		try {
@@ -43,6 +47,9 @@
 	onMount(() => {
 		load();
 		loadEvents();
+		platformInfo()
+			.then((p) => (family = p.family))
+			.catch(() => {});
 		const timer = setInterval(loadEvents, 15000);
 		return () => clearInterval(timer);
 	});
@@ -64,7 +71,12 @@
 	async function installModsec() {
 		const ok = await dialogs.confirm({
 			title: t('Install ModSecurity?'),
-			body: t('Builds the ModSecurity module for the installed nginx and downloads the OWASP Core Rule Set. Takes a few minutes; nginx is tested before reload.'),
+			body:
+				family === 'arch'
+					? t('Installs nginx-mod-modsecurity from the Arch repositories (pacman upgrades the whole system, as always on Arch) and downloads the OWASP Core Rule Set. nginx is tested before reload.')
+					: family === 'rhel'
+						? t('Builds the ModSecurity module for the installed nginx (libmodsecurity from EPEL) and downloads the OWASP Core Rule Set. nginx is then version-locked (dnf versionlock) until you rebuild. Takes a few minutes; nginx is tested before reload.')
+						: t('Builds the ModSecurity module for the installed nginx and downloads the OWASP Core Rule Set. Takes a few minutes; nginx is tested before reload.'),
 			confirm: t('Install')
 		});
 		if (!ok) return;
@@ -73,9 +85,9 @@
 	}
 
 	async function ban(ip: string) {
-		if (!(await dialogs.confirm({ title: t('Ban {ip}?', { ip }), body: t('Fail2ban blocks this address on every port (jail cockpit-waf).'), confirm: t('Ban'), danger: true }))) return;
+		if (!(await dialogs.confirm({ title: t('Ban {ip}?', { ip }), body: t('Fail2ban blocks this address on every port (jail neximus-waf).'), confirm: t('Ban'), danger: true }))) return;
 		try {
-			await api.security.ban('cockpit-waf', ip);
+			await api.security.ban('neximus-waf', ip);
 			toasts.ok(t('{ip} banned', { ip }));
 		} catch (e) {
 			toasts.error(e);
@@ -112,7 +124,7 @@
 			danger: true,
 			run: (rows) => {
 				const ips = [...new Set(rows.map((e) => e.ip))];
-				return runBulk(ips, { label: t('Ban'), name: (ip) => ip, confirm: true, run: (ip) => api.security.ban('cockpit-waf', ip) });
+				return runBulk(ips, { label: t('Ban'), name: (ip) => ip, confirm: true, run: (ip) => api.security.ban('neximus-waf', ip) });
 			}
 		}
 	];
@@ -181,11 +193,16 @@
 	<div class="card mb-3">
 		<div class="card-head"><span class="card-title">ModSecurity + OWASP CRS</span></div>
 		<div class="flex flex-wrap items-center gap-3 p-4 text-[13px]">
-			{#if ov.modsecurity.installed}
+			{#if ms?.available === false}
+				<span class="pill pill-zinc">{t('Not available')}</span>
+				<span class="muted">{ms.unavailable_reason ?? t('ModSecurity is not available on this system.')}</span>
+			{:else if ov.modsecurity.installed}
 				<span class="pill pill-dot {ov.modsecurity.module_loaded ? 'pill-green' : 'pill-amber'}">{ov.modsecurity.module_loaded ? t('Module loaded') : t('Installed, module not loaded')}</span>
 				{#if ov.modsecurity.crs_version}<span class="muted">CRS {ov.modsecurity.crs_version}</span>{/if}
 				{#if ov.modsecurity.nginx_version}<span class="muted">nginx {ov.modsecurity.nginx_version}</span>{/if}
-				<button class="btn btn-sm" onclick={installModsec}><Download size={13} /> {t('Rebuild / update')}</button>
+				{#if ms?.source === 'package'}<span class="muted">{t('distribution package (follows nginx upgrades)')}</span>{/if}
+				{#if ms?.held}<span class="pill pill-zinc" title={t('nginx upgrades wait until the module is rebuilt for the new version')}>{t('nginx version-locked')}</span>{/if}
+				<button class="btn btn-sm" onclick={installModsec}><Download size={13} /> {ms?.source === 'package' ? t('Reinstall / update rules') : t('Rebuild / update')}</button>
 			{:else}
 				<span class="pill pill-zinc">{t('Not installed')}</span>
 				<span class="muted">{t('Optional, per site. Heavier than the light WAF; use it for the most exposed sites.')}</span>

@@ -1,0 +1,57 @@
+Repository      : core
+Name            : bash
+Version         : 5.3.20-1
+Description     : The GNU Bourne Again shell
+Architecture    : x86_64
+URL             : https://www.gnu.org/software/bash/bash.html
+Licenses        : GPL-3.0-or-later
+Groups          : None
+Provides        : sh
+Depends On      : readline  libreadline.so=8-64  glibc  ncurses
+Optional Deps   : bash-completion: for tab completion
+Conflicts With  : None
+Replaces        : None
+Download Size   : 1954.93 KiB
+Installed Size  : 9820.16 KiB
+Packager        : Tobias Powalowski <tpowa@archlinux.org>
+Build Date      : Tue Sep 15 19:47:19 2026
+Validated By    : SHA-256 Sum  Signature
+
+Repository      : extra
+Name            : php
+Version         : 8.5.13-1
+Description     : A general-purpose scripting language that is especially suited to web development
+Architecture    : x86_64
+URL             : https://www.php.net/
+Licenses        : PHP-3.01
+Groups          : None
+Provides        : php-interpreter=8.5  php-intl=8.5.13
+Depends On      : libxml2  curl  libzip  pcre2  argon2  oniguruma
+Optional Deps   : None
+Conflicts With  : php-intl
+Replaces        : php-intl
+Download Size   : 5.70 MiB
+Installed Size  : 39.21 MiB
+Packager        : Pierre Schmitz <pierre@archlinux.org>
+Build Date      : Thu Nov 19 14:21:43 2026
+Validated By    : SHA-256 Sum  Signature
+
+Repository      : extra
+Name            : php-legacy
+Version         : 8.3.37-1
+Description     : A general-purpose scripting language that is especially suited to web development
+Architecture    : x86_64
+URL             : https://www.php.net/
+Licenses        : PHP-3.01
+Groups          : None
+Provides        : php-interpreter=8.3  php-legacy-intl=8.3.37
+Depends On      : libxml2  curl  libzip  pcre2  argon2  oniguruma
+Optional Deps   : None
+Conflicts With  : php-legacy-intl
+Replaces        : php-legacy-intl
+Download Size   : 4.57 MiB
+Installed Size  : 28.86 MiB
+Packager        : Pierre Schmitz <pierre@archlinux.org>
+Build Date      : Thu Nov 19 14:28:08 2026
+Validated By    : SHA-256 Sum  Signature
+

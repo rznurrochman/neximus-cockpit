@@ -1,0 +1,4 @@
+examplenet_example.com=public_html/example.net
+blog_example.com=public_html/blog
+static_example.com=static
+app_example.com=app/public

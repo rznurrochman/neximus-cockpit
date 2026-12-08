@@ -1,0 +1,9 @@
+NAME="Fedora Linux"
+VERSION="41 (Server Edition)"
+ID=fedora
+VERSION_ID=41
+VERSION_CODENAME=""
+PLATFORM_ID="platform:f41"
+PRETTY_NAME="Fedora Linux 41 (Server Edition)"
+ANSI_COLOR="0;38;2;60;110;180"
+HOME_URL="https://fedoraproject.org/"

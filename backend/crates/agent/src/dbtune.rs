@@ -1,13 +1,18 @@
 //! Database servers (phase 6): the panel's drop-in (`99-cockpit.cnf` / `conf.d/99-cockpit.conf`), validated
 //! before anything restarts; restarts with a health wait and a rollback to the last configuration the server
-//! started with; the 01:00 schedule; slow logs; TLS files; remote access (ufw rules tagged
-//! `cockpit-db-<engine>`, listen address, pg_hba block). SQL (SET GLOBAL, users, KILL) is the API's job.
+//! started with; the 01:00 schedule; slow logs; TLS files; remote access (firewall rules tagged
+//! `neximus-db-<engine>` through `crate::firewall` (ufw or firewalld), listen address, pg_hba block). SQL
+//! (SET GLOBAL, users, KILL) is the API's job. Paths and units per platform: `Platform::mysql_conf`,
+//! `mysql_tls_dir`, `pg` (Debian: clusters /etc/postgresql/<v>/main; RHEL /var/lib/pgsql/data or PGDG
+//! /var/lib/pgsql/<v>/data; Arch /var/lib/postgres/data).
 use crate::cmd::{cmd, is_active};
 use crate::fsx;
 use crate::log::Log;
 use crate::sys::{self, R};
-use cockpit_proto::dbtune::{self as dt, HbaEntry, UfwRule};
-use cockpit_proto::{DbEngine, DbRestartWhen, Op};
+use crate::firewall;
+use cockpit_proto::dbtune::{self as dt, HbaEntry};
+use cockpit_proto::platform::{Family, FirewallKind, PgLayout, Platform};
+use cockpit_proto::{paths, DbEngine, DbRestartWhen, Op};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -15,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-const STATE: &str = "/var/lib/cockpit/db";
+const STATE: &str = "/var/lib/neximus/db";
 const SLOW_TAIL: u64 = 4 * 1024 * 1024;
 static LOCK: Mutex<()> = Mutex::const_new(());
 
@@ -26,8 +31,10 @@ fn ename(e: DbEngine) -> &'static str {
     }
 }
 
+/// ufw comment of the remote-access rules ("neximus-db-mariadb"; rules from release 0.1 say "cockpit-db-mariadb",
+/// see `dt::is_tagged`).
 pub fn tag(e: DbEngine) -> String {
-    format!("cockpit-db-{}", ename(e))
+    paths::os_name(&format!("db-{}", ename(e)))
 }
 
 #[derive(Debug, Clone)]
@@ -35,8 +42,39 @@ struct Server {
     engine: DbEngine,
     dropin: PathBuf,
     unit: String,
-    /// PostgreSQL: major version and /etc/postgresql/<v>/main
-    pg: Option<(String, PathBuf)>,
+    /// owner and mode of the drop-in (and its directory when the panel creates it)
+    dropin_owner: (u32, u32),
+    dropin_mode: u32,
+    /// MariaDB: the panel's TLS directory (PostgreSQL: `pg.tls_dir`)
+    my_tls_dir: PathBuf,
+    pg: Option<PgServer>,
+}
+
+/// Where the PostgreSQL server of this host lives (Debian: the highest cluster `main`; RHEL / Arch: the one data
+/// directory of the distribution package, RHEL also a versioned PGDG cluster).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgServer {
+    version: String,
+    /// postgresql.conf, pg_hba.conf, conf.d
+    conf_dir: PathBuf,
+    data_dir: PathBuf,
+    bin_dir: PathBuf,
+    unit: String,
+    log: PgLog,
+    tls_dir: PathBuf,
+    /// Debian: validate with `--config-file` (config outside the data directory); else `-D data_dir`
+    split_conf: bool,
+}
+
+/// The server log that holds the slow statements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PgLog {
+    /// Debian: /var/log/postgresql/postgresql-<v>-main.log
+    File(PathBuf),
+    /// RHEL: logging_collector files (data/log/postgresql-<day>.log), the newest one
+    Dir(PathBuf),
+    /// Arch: stderr → the journal of the unit
+    Journal(String),
 }
 
 impl Server {
@@ -47,7 +85,11 @@ impl Server {
         Path::new(STATE).join(format!("{}-dropin.good-absent", ename(self.engine)))
     }
     fn restart_unit(&self) -> String {
-        format!("cockpit-db-restart-{}", ename(self.engine))
+        paths::os_name(&format!("db-restart-{}", ename(self.engine)))
+    }
+    /// the unit and its name before release 0.2 (a restart scheduled before the upgrade still fires under it)
+    fn restart_units(&self) -> [String; 2] {
+        [self.restart_unit(), paths::legacy_os_name(&format!("db-restart-{}", ename(self.engine)))]
     }
     fn restart_at_file(&self) -> PathBuf {
         Path::new(STATE).join(format!("{}-restart-at", ename(self.engine)))
@@ -58,10 +100,12 @@ impl Server {
             DbEngine::Postgres => "postgres",
         }
     }
+    /// /etc/mysql/cockpit-ssl, /etc/postgresql/cockpit-ssl (Debian); /etc/my.cnf.d/cockpit-ssl,
+    /// /var/lib/pgsql/cockpit-ssl (RHEL); /etc/my.cnf.d/cockpit-ssl, /var/lib/postgres/cockpit-ssl (Arch)
     fn tls_dir(&self) -> PathBuf {
-        match self.engine {
-            DbEngine::Mariadb => PathBuf::from("/etc/mysql/cockpit-ssl"),
-            DbEngine::Postgres => PathBuf::from("/etc/postgresql/cockpit-ssl"),
+        match &self.pg {
+            Some(pg) => pg.tls_dir.clone(),
+            None => self.my_tls_dir.clone(),
         }
     }
 }
@@ -70,15 +114,32 @@ async fn unit_loaded(unit: &str) -> bool {
     cmd("systemctl").args(["show", "-p", "LoadState", "--value", unit]).output().await.map(|o| o.stdout.trim() == "loaded").unwrap_or(false)
 }
 
+/// `path` under `root` (unit tests use a fixture tree; the agent uses "/").
+fn at(root: &Path, path: impl AsRef<Path>) -> PathBuf {
+    let p = path.as_ref();
+    root.join(p.strip_prefix("/").unwrap_or(p))
+}
+
+/// my.cnf candidates, this platform's first (Debian /etc/mysql/my.cnf, else /etc/my.cnf).
+fn my_cnf_candidates(p: &Platform) -> Vec<&'static str> {
+    let mut v = vec![p.mysql_conf().0];
+    for c in ["/etc/mysql/my.cnf", "/etc/my.cnf"] {
+        if !v.contains(&c) {
+            v.push(c);
+        }
+    }
+    v
+}
+
 /// The directory MariaDB reads last (`!includedir` of my.cnf and the files it includes).
-fn my_dropin_dir() -> R<PathBuf> {
-    let main = ["/etc/mysql/my.cnf", "/etc/my.cnf"].into_iter().find(|p| Path::new(p).exists()).ok_or("MariaDB's my.cnf was not found.")?;
-    let text = std::fs::read_to_string(main).map_err(|e| format!("{main}: {e}"))?;
+fn my_dropin_dir(p: &Platform, root: &Path) -> R<PathBuf> {
+    let main = my_cnf_candidates(p).into_iter().find(|c| at(root, c).exists()).ok_or("MariaDB's my.cnf was not found.")?;
+    let text = std::fs::read_to_string(at(root, main)).map_err(|e| format!("{main}: {e}"))?;
     let mut texts = vec![(main.to_string(), text.clone())];
     for inc in dt::includes(&text) {
-        if let Ok(t) = std::fs::read_to_string(&inc) {
+        if let Ok(t) = std::fs::read_to_string(at(root, &inc)) {
             for inc2 in dt::includes(&t) {
-                if let Ok(t2) = std::fs::read_to_string(&inc2) {
+                if let Ok(t2) = std::fs::read_to_string(at(root, &inc2)) {
                     texts.push((inc2, t2));
                 }
             }
@@ -89,10 +150,10 @@ fn my_dropin_dir() -> R<PathBuf> {
     Ok(PathBuf::from(dir))
 }
 
-/// Highest installed PostgreSQL cluster `main`.
-fn pg_cluster() -> R<(String, PathBuf)> {
+/// Highest installed Debian PostgreSQL cluster `main`.
+fn pg_cluster_debian(root: &Path) -> R<String> {
     let mut best: Option<(f64, String)> = None;
-    for e in std::fs::read_dir("/etc/postgresql").map_err(|_| "PostgreSQL is not installed.")?.flatten() {
+    for e in std::fs::read_dir(at(root, "/etc/postgresql")).map_err(|_| "PostgreSQL is not installed.")?.flatten() {
         let v = e.file_name().to_string_lossy().into_owned();
         if let Ok(n) = v.parse::<f64>() {
             if e.path().join("main/postgresql.conf").exists() && best.as_ref().is_none_or(|b| n > b.0) {
@@ -101,8 +162,83 @@ fn pg_cluster() -> R<(String, PathBuf)> {
         }
     }
     let (_, v) = best.ok_or("No PostgreSQL cluster (/etc/postgresql/<version>/main) was found.")?;
-    let dir = PathBuf::from(format!("/etc/postgresql/{v}/main"));
-    Ok((v, dir))
+    Ok(v)
+}
+
+/// Major version of an initialised data directory (`PG_VERSION`).
+fn pg_version_of(root: &Path, data_dir: &str) -> Option<String> {
+    let v = std::fs::read_to_string(at(root, Path::new(data_dir).join("PG_VERSION"))).ok()?;
+    let v = v.trim().to_string();
+    (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
+}
+
+/// RHEL with the PGDG packages instead of AppStream: /var/lib/pgsql/<v>/data, /usr/pgsql-<v>/bin, postgresql-<v>.
+fn pg_pgdg(root: &Path) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    for e in std::fs::read_dir(at(root, "/var/lib/pgsql")).ok()?.flatten() {
+        let v = e.file_name().to_string_lossy().into_owned();
+        if let Ok(n) = v.parse::<f64>() {
+            if e.path().join("data/PG_VERSION").exists() && at(root, format!("/usr/pgsql-{v}/bin/postgres")).exists() && best.as_ref().is_none_or(|b| n > b.0) {
+                best = Some((n, v));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The PostgreSQL server of platform `p`, probed under `root`.
+fn pg_locate(p: &Platform, root: &Path) -> R<PgServer> {
+    if p.family == Family::Debian {
+        let v = pg_cluster_debian(root)?;
+        let l = p.pg(&v);
+        return Ok(PgServer {
+            conf_dir: l.conf_dir.into(),
+            data_dir: l.data_dir.into(),
+            bin_dir: l.bin_dir.into(),
+            unit: l.unit,
+            log: PgLog::File(l.log_file.unwrap_or_else(|| format!("/var/log/postgresql/postgresql-{v}-main.log")).into()),
+            tls_dir: l.tls_dir.into(),
+            split_conf: true,
+            version: v,
+        });
+    }
+    let l = p.pg("");
+    let from_layout = |v: String, l: PgLayout| PgServer {
+        log: match (&l.log_file, &l.log_dir) {
+            (Some(f), _) => PgLog::File(f.into()),
+            (None, Some(d)) => PgLog::Dir(d.into()),
+            (None, None) => PgLog::Journal(l.unit.clone()),
+        },
+        conf_dir: l.conf_dir.into(),
+        data_dir: l.data_dir.into(),
+        bin_dir: l.bin_dir.into(),
+        unit: l.unit,
+        tls_dir: l.tls_dir.into(),
+        split_conf: false,
+        version: v,
+    };
+    if let Some(v) = pg_version_of(root, &l.data_dir) {
+        return Ok(from_layout(v, l));
+    }
+    if p.family == Family::Rhel {
+        if let Some(v) = pg_pgdg(root) {
+            let data = format!("/var/lib/pgsql/{v}/data");
+            let pgdg = PgLayout {
+                conf_dir: data.clone(),
+                log_dir: Some(format!("{data}/log")),
+                log_file: None,
+                data_dir: data,
+                unit: format!("postgresql-{v}"),
+                bin_dir: format!("/usr/pgsql-{v}/bin"),
+                ..l
+            };
+            return Ok(from_layout(v, pgdg));
+        }
+    }
+    if !at(root, Path::new(&l.bin_dir).join("postgres")).exists() {
+        return Err("PostgreSQL is not installed.".into());
+    }
+    Err(format!("No PostgreSQL cluster ({}) was found: it is created when PostgreSQL is installed through the panel (System → Packages) or the installer.", l.data_dir))
 }
 
 /// `include_dir = 'conf.d'` (uncommented) in postgresql.conf?
@@ -114,22 +250,32 @@ pub fn pg_includes_confd(conf: &str) -> bool {
 }
 
 async fn server(e: DbEngine) -> R<Server> {
+    let p = sys::platform();
+    let root = Path::new("/");
     match e {
         DbEngine::Mariadb => {
             if sys::which("mariadbd").is_none() && !Path::new("/usr/sbin/mariadbd").exists() && !Path::new("/usr/sbin/mysqld").exists() {
                 return Err("MariaDB is not installed.".into());
             }
-            let dir = my_dropin_dir()?;
+            let dir = my_dropin_dir(p, root)?;
             let unit = if unit_loaded("mariadb.service").await { "mariadb" } else { "mysql" };
-            Ok(Server { engine: e, dropin: dir.join("99-cockpit.cnf"), unit: unit.into(), pg: None })
+            Ok(Server { engine: e, dropin: dir.join("99-cockpit.cnf"), unit: unit.into(), dropin_owner: (0, 0), dropin_mode: 0o644, my_tls_dir: p.mysql_tls_dir().into(), pg: None })
         }
         DbEngine::Postgres => {
-            let (v, dir) = pg_cluster()?;
-            let conf = std::fs::read_to_string(dir.join("postgresql.conf")).unwrap_or_default();
+            let pg = pg_locate(p, root)?;
+            let conf_file = pg.conf_dir.join("postgresql.conf");
+            let conf = std::fs::read_to_string(&conf_file).unwrap_or_default();
             if !pg_includes_confd(&conf) {
-                return Err(format!("{}/postgresql.conf has no `include_dir = 'conf.d'`: add it first.", dir.display()));
+                return Err(format!("{} has no `include_dir = 'conf.d'`: add it first.", conf_file.display()));
             }
-            Ok(Server { engine: e, dropin: dir.join("conf.d/99-cockpit.conf"), unit: format!("postgresql@{v}-main"), pg: Some((v, dir)) })
+            // Debian: /etc/postgresql/<v>/main/conf.d (root's); elsewhere conf.d is inside the data directory
+            let (owner, mode) = if pg.split_conf {
+                ((0, 0), 0o644)
+            } else {
+                let u = sys::user("postgres").ok_or("The postgres system user does not exist.")?;
+                ((u.uid, u.gid), 0o600)
+            };
+            Ok(Server { engine: e, dropin: pg.conf_dir.join("conf.d/99-cockpit.conf"), unit: pg.unit.clone(), dropin_owner: owner, dropin_mode: mode, my_tls_dir: PathBuf::new(), pg: Some(pg) })
         }
     }
 }
@@ -141,16 +287,17 @@ fn read_dropin(s: &Server) -> String {
 fn write_dropin(s: &Server, content: &str) -> R<()> {
     if let Some(dir) = s.dropin.parent() {
         if !dir.exists() {
-            fsx::ensure_dir(dir, 0o755, Some((0, 0))).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let mode = if s.dropin_mode & 0o004 != 0 { 0o755 } else { 0o700 };
+            fsx::ensure_dir(dir, mode, Some(s.dropin_owner)).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    fsx::write_atomic(&s.dropin, content.as_bytes(), 0o644, Some((0, 0))).map_err(|e| format!("{}: {e}", s.dropin.display()))
+    fsx::write_atomic(&s.dropin, content.as_bytes(), s.dropin_mode, Some(s.dropin_owner)).map_err(|e| format!("{}: {e}", s.dropin.display()))
 }
 
 fn restore_dropin(s: &Server, old: &Option<Vec<u8>>) {
     match old {
         Some(b) => {
-            let _ = fsx::write_atomic(&s.dropin, b, 0o644, Some((0, 0)));
+            let _ = fsx::write_atomic(&s.dropin, b, s.dropin_mode, Some(s.dropin_owner));
         }
         None => {
             let _ = fsx::remove_if_exists(&s.dropin);
@@ -158,19 +305,36 @@ fn restore_dropin(s: &Server, old: &Option<Vec<u8>>) {
     }
 }
 
-fn my_bin() -> &'static str {
+fn my_bin() -> String {
     if Path::new("/usr/sbin/mariadbd").exists() {
-        "/usr/sbin/mariadbd"
+        "/usr/sbin/mariadbd".into()
+    } else if let Some(p) = sys::which("mariadbd") {
+        p.to_string_lossy().into_owned()
     } else {
-        "/usr/sbin/mysqld"
+        "/usr/sbin/mysqld".into()
     }
+}
+
+/// `postgres -C data_directory` arguments that load the whole configuration: Debian keeps it outside the data
+/// directory (`--config-file`), RHEL / Arch inside (`-D`).
+fn pg_check_args(pg: &PgServer) -> Vec<String> {
+    let bin = pg.bin_dir.join("postgres").to_string_lossy().into_owned();
+    let mut v = vec!["-u".to_string(), "postgres".into(), "--".into(), bin];
+    if pg.split_conf {
+        v.push(format!("--config-file={}", pg.conf_dir.join("postgresql.conf").display()));
+    } else {
+        v.push("-D".into());
+        v.push(pg.data_dir.to_string_lossy().into_owned());
+    }
+    v.extend(["-C".to_string(), "data_directory".into()]);
+    v
 }
 
 /// The server accepts the whole configuration (not only our file).
 async fn validate(s: &Server, keys: &BTreeMap<String, Option<String>>) -> R<()> {
     match s.engine {
         DbEngine::Mariadb => {
-            let o = cmd(my_bin()).args(["--help", "--verbose", "--user=mysql"]).timeout(60).output().await?;
+            let o = cmd(&my_bin()).args(["--help", "--verbose", "--user=mysql"]).timeout(60).output().await?;
             let errors: Vec<&str> = o.stderr.lines().chain(o.stdout.lines()).filter(|l| l.contains("[ERROR]") || l.contains("unknown variable") || l.contains("unknown option")).collect();
             if !o.ok() || !errors.is_empty() {
                 let msg = if errors.is_empty() { o.message() } else { errors.join("\n") };
@@ -199,13 +363,9 @@ async fn validate(s: &Server, keys: &BTreeMap<String, Option<String>>) -> R<()> 
             Ok(())
         }
         DbEngine::Postgres => {
-            let (v, dir) = s.pg.clone().ok_or("no cluster")?;
-            let bin = format!("/usr/lib/postgresql/{v}/bin/postgres");
-            let conf = dir.join("postgresql.conf");
+            let pg = s.pg.as_ref().ok_or("no cluster")?;
             let o = cmd("runuser")
-                .args(["-u", "postgres", "--", &bin])
-                .arg(format!("--config-file={}", conf.display()))
-                .args(["-C", "data_directory"])
+                .args(pg_check_args(pg))
                 .cwd("/tmp")
                 .timeout(60)
                 .output()
@@ -265,7 +425,7 @@ fn restore_good(s: &Server) -> bool {
         return true;
     }
     match fsx::read_opt(&s.good()) {
-        Some(b) => fsx::write_atomic(&s.dropin, &b, 0o644, Some((0, 0))).is_ok(),
+        Some(b) => fsx::write_atomic(&s.dropin, &b, s.dropin_mode, Some(s.dropin_owner)).is_ok(),
         None => false,
     }
 }
@@ -309,14 +469,19 @@ pub fn next_0100_jakarta(now: i64) -> i64 {
 }
 
 async fn cancel_schedule(s: &Server) {
-    let u = s.restart_unit();
-    let _ = cmd("systemctl").args(["stop", &format!("{u}.timer")]).output().await;
-    let _ = cmd("systemctl").args(["reset-failed", &format!("{u}.timer"), &format!("{u}.service")]).output().await;
+    for u in s.restart_units() {
+        let _ = cmd("systemctl").args(["stop", &format!("{u}.timer")]).output().await;
+        let _ = cmd("systemctl").args(["reset-failed", &format!("{u}.timer"), &format!("{u}.service")]).output().await;
+    }
     let _ = fsx::remove_if_exists(&s.restart_at_file());
 }
 
 async fn scheduled_at(s: &Server) -> Option<i64> {
-    if !is_active(&format!("{}.timer", s.restart_unit())).await {
+    let mut active = false;
+    for u in s.restart_units() {
+        active |= is_active(&format!("{u}.timer")).await;
+    }
+    if !active {
         return None;
     }
     std::fs::read_to_string(s.restart_at_file()).ok()?.trim().parse().ok()
@@ -390,7 +555,7 @@ pub async fn tune_read(e: DbEngine) -> R<Value> {
         "values": dt::parse(e, &content),
         "service": s.unit,
         "running": is_active(&s.unit).await,
-        "pg_version": s.pg.as_ref().map(|p| p.0.clone()),
+        "pg_version": s.pg.as_ref().map(|p| p.version.clone()),
         "scheduled_restart": scheduled_at(&s).await,
     }))
 }
@@ -468,10 +633,18 @@ pub async fn slow_log(e: DbEngine, path: Option<&str>, limit: u32) -> R<Value> {
             }
             real
         }
-        DbEngine::Postgres => {
-            let (v, _) = pg_cluster()?;
-            PathBuf::from(format!("/var/log/postgresql/postgresql-{v}-main.log"))
-        }
+        DbEngine::Postgres => match pg_locate(sys::platform(), Path::new("/"))?.log {
+            PgLog::File(f) => f,
+            PgLog::Dir(d) => match newest_log(&d) {
+                Some(f) => f,
+                None => return Ok(json!({ "path": d, "exists": false, "entries": [] })),
+            },
+            PgLog::Journal(unit) => {
+                let o = cmd("journalctl").args(["-u", &unit, "-o", "cat", "--no-pager", "-n", "20000"]).timeout(60).output().await?;
+                let text = tail_bytes(&o.stdout, SLOW_TAIL as usize);
+                return Ok(json!({ "path": format!("journalctl -u {unit}"), "exists": true, "entries": dt::parse_pg_slow(text, limit as usize) }));
+            }
+        },
     };
     if !file.exists() {
         return Ok(json!({ "path": file, "exists": false, "entries": [] }));
@@ -482,6 +655,34 @@ pub async fn slow_log(e: DbEngine, path: Option<&str>, limit: u32) -> R<Value> {
         DbEngine::Postgres => dt::parse_pg_slow(&text, limit as usize),
     };
     Ok(json!({ "path": file, "exists": true, "entries": entries }))
+}
+
+/// The newest `*.log` of a logging_collector directory (RHEL: postgresql-Mon.log … postgresql-Sun.log).
+fn newest_log(dir: &Path) -> Option<PathBuf> {
+    let files: Vec<(PathBuf, std::time::SystemTime)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            (m.is_file() && e.path().extension().is_some_and(|x| x == "log")).then(|| (e.path(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))
+        })
+        .collect();
+    files.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))).map(|f| f.0)
+}
+
+/// The last `max` bytes of `text`, starting at a line.
+fn tail_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    match text[start..].find('\n') {
+        Some(i) => &text[start + i + 1..],
+        None => &text[start..],
+    }
 }
 
 // ------------------------------------------------------------------ TLS
@@ -591,10 +792,25 @@ fn tls_keys(s: &Server) -> BTreeMap<String, Option<String>> {
 
 // ------------------------------------------------------------------ remote access
 
-async fn ufw_rules() -> R<(bool, Vec<UfwRule>)> {
-    let o = cmd("ufw").args(["status", "numbered"]).output().await?;
-    let (active, rules) = crate::firewall::parse_numbered(&o.stdout);
-    Ok((active, rules.into_iter().map(|r| UfwRule { number: r.number, to: r.to, from: r.from, comment: r.comment }).collect()))
+/// Why remote access cannot be opened with this firewall state (`firewall::active()`), if it cannot.
+fn firewall_refusal(fw: Option<bool>, backend: FirewallKind) -> Option<String> {
+    match fw {
+        None => Some(match backend {
+            FirewallKind::Ufw => "ufw is not installed: remote database access relies on the firewall (System → Packages → Ufw).".to_string(),
+            FirewallKind::Firewalld => "firewalld is not installed: remote database access relies on the firewall (System → Packages → Firewall).".to_string(),
+        }),
+        Some(false) => Some("The firewall is off: turn it on (Firewall page) before opening database access, or the port would be open to everyone.".into()),
+        Some(true) => None,
+    }
+}
+
+/// Sources of the panel's rules for `port`/tcp (tagged rules of the firewall backend), sorted, without duplicates.
+fn tagged_sources(rules: &[firewall::Tagged], port: u16) -> Vec<String> {
+    let port_to = format!("{port}/tcp");
+    let mut v: Vec<String> = rules.iter().filter(|r| r.port == port_to).map(|r| r.source.clone()).collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 fn listen_key(e: DbEngine) -> &'static str {
@@ -607,14 +823,10 @@ fn listen_key(e: DbEngine) -> &'static str {
 pub async fn remote_apply(e: DbEngine, sources: &[String], port: u16, hba: &[HbaEntry], san: &[String]) -> R<Value> {
     let _g = LOCK.lock().await;
     let s = server(e).await?;
-    let ufw = sys::which("ufw").is_some();
+    let fw = firewall::active().await;
     if !sources.is_empty() {
-        if !ufw {
-            return Err("ufw is not installed: remote database access relies on the firewall (System → Packages → Ufw).".into());
-        }
-        let (active, _) = ufw_rules().await?;
-        if !active {
-            return Err("The firewall is off: turn it on (Firewall page) before opening database access, or the port would be open to everyone.".into());
+        if let Some(why) = firewall_refusal(fw, firewall::backend()) {
+            return Err(why);
         }
         ensure_tls(&s, san).await?;
     }
@@ -637,8 +849,8 @@ pub async fn remote_apply(e: DbEngine, sources: &[String], port: u16, hba: &[Hba
         write_validated(&s, &content, &BTreeMap::new()).await?;
     }
     // pg_hba block + reload (ssl and hba are reloadable)
-    if let Some((_, dir)) = &s.pg {
-        let hba_path = dir.join("pg_hba.conf");
+    if let Some(pg) = &s.pg {
+        let hba_path = pg.conf_dir.join("pg_hba.conf");
         let old = std::fs::read_to_string(&hba_path).map_err(|e| format!("{}: {e}", hba_path.display()))?;
         let new = dt::hba_rewrite(&old, hba);
         if new != old {
@@ -650,24 +862,16 @@ pub async fn remote_apply(e: DbEngine, sources: &[String], port: u16, hba: &[Hba
             let _ = cmd("systemctl").args(["reload", &s.unit]).output().await;
         }
     }
-    // firewall
-    let (mut added, mut removed) = (Vec::new(), Vec::new());
-    if ufw {
-        let (_, rules) = ufw_rules().await?;
-        let (add, del) = dt::ufw_diff(&rules, sources, port, &tag(e));
-        for n in del {
-            cmd("ufw").args(["--force", "delete", &n.to_string()]).ok().await?;
-            removed.push(n);
-        }
-        for src in add {
-            cmd("ufw").args(["allow", "proto", "tcp", "from", &src, "to", "any", "port", &port.to_string(), "comment", &tag(e)]).ok().await?;
-            added.push(src);
-        }
-    }
+    // firewall (ufw or firewalld): exactly `sources` through the rules tagged neximus-db-<engine>; installed but
+    // off still reconciles (closing access works while the firewall is down)
+    let sync = if fw.is_some() { firewall::tagged_sync(&tag(e), sources, port).await? } else { firewall::TagSync::default() };
     let content = read_dropin(&s);
+    let fw_json = json!({ "added": sync.added, "removed": sync.removed });
     Ok(json!({
         "listen_configured": dt::parse(e, &content).get(listen_key(e)).cloned(),
-        "ufw": { "added": added, "removed": removed },
+        "ufw": fw_json,
+        "firewall": fw_json,
+        "firewall_backend": firewall::backend().as_str(),
         "tls": !sources.is_empty(),
     }))
 }
@@ -678,23 +882,20 @@ pub async fn remote_status(e: DbEngine, port: u16) -> R<Value> {
     let tls_on = ca.exists() && s.tls_dir().join("server-cert.pem").exists();
     let ca_pem = if tls_on { std::fs::read_to_string(&ca).ok() } else { None };
     let fp = if tls_on { fingerprint(&ca).await } else { None };
-    let (ufw_active, rules) = if sys::which("ufw").is_some() { ufw_rules().await.unwrap_or((false, vec![])) } else { (false, vec![]) };
-    let t = tag(e);
-    let port_to = format!("{port}/tcp");
-    let mut sources: Vec<String> = rules
-        .iter()
-        .filter(|r| r.comment.as_deref() == Some(t.as_str()) && r.to.trim_end_matches(" (v6)") == port_to)
-        .map(|r| r.from.trim_end_matches(" (v6)").to_string())
-        .collect();
-    sources.sort();
-    sources.dedup();
+    let fw = firewall::active().await;
+    let rules = if fw.is_some() { firewall::tagged_list(&tag(e)).await.unwrap_or_default() } else { vec![] };
+    let sources = tagged_sources(&rules, port);
     let content = read_dropin(&s);
     Ok(json!({
         "listen_configured": dt::parse(e, &content).get(listen_key(e)).cloned(),
         "tls": { "enabled": tls_on, "ca_pem": ca_pem, "fingerprint": fp },
         "rules": sources,
-        "ufw_installed": sys::which("ufw").is_some(),
-        "ufw_active": ufw_active,
+        // ufw_* = the release-0.1 names of firewall_* (whatever the backend)
+        "ufw_installed": fw.is_some(),
+        "ufw_active": fw == Some(true),
+        "firewall_installed": fw.is_some(),
+        "firewall_active": fw == Some(true),
+        "firewall_backend": firewall::backend().as_str(),
         "service": s.unit,
     }))
 }
@@ -721,6 +922,208 @@ mod tests {
         assert!(pg_includes_confd("include_dir = 'conf.d'\t# include files ending in '.conf'\n"));
         assert!(!pg_includes_confd("#include_dir = 'conf.d'\n"));
         assert!(!pg_includes_confd("include_dir = 'other'\n"));
+    }
+
+    // ---- per-platform layouts (fixtures recorded in rockylinux:9 with MariaDB 10.11 from rpm.mariadb.org +
+    // AppStream postgresql-server 16, and archlinux with mariadb 13.1 + postgresql 18, 2026-12-07)
+
+    fn plat(os_release: &str) -> Platform {
+        cockpit_proto::platform::detect(os_release).unwrap()
+    }
+    fn debian() -> Platform {
+        plat(include_str!("../../proto/tests/fixtures/os-release/ubuntu2204"))
+    }
+    fn rocky() -> Platform {
+        plat(include_str!("../../proto/tests/fixtures/os-release/rocky9"))
+    }
+    fn arch() -> Platform {
+        plat(include_str!("../../proto/tests/fixtures/os-release/arch"))
+    }
+
+    /// A throwaway root with `files` (path, content).
+    fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nxtest-wp7-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (p, c) in files {
+            let f = at(&root, p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, c).unwrap();
+        }
+        root
+    }
+
+    /// /etc/my.cnf of the MariaDB RPMs (rpm.mariadb.org) and of Arch's mariadb package (identical)
+    const MY_CNF_RPM: &str = "#\n# This group is read both by the client and the server\n# use it for options that affect everything\n#\n[client-server]\n\n#\n# include *.cnf from the config directory\n#\n!includedir /etc/my.cnf.d\n\n";
+    const MY_CNF_DEBIAN: &str = "[client-server]\nsocket = /run/mysqld/mysqld.sock\n!includedir /etc/mysql/conf.d/\n!includedir /etc/mysql/mariadb.conf.d/\n";
+
+    #[test]
+    fn mariadb_dropin_dir_per_family() {
+        let root = tree("my-deb", &[("/etc/mysql/my.cnf", MY_CNF_DEBIAN), ("/etc/mysql/mariadb.conf.d/50-server.cnf", "[mysqld]\n")]);
+        assert_eq!(my_dropin_dir(&debian(), &root).unwrap(), PathBuf::from("/etc/mysql/mariadb.conf.d"));
+        let root = tree("my-rpm", &[("/etc/my.cnf", MY_CNF_RPM), ("/etc/my.cnf.d/server.cnf", "[server]\n[mysqld]\n")]);
+        assert_eq!(my_dropin_dir(&rocky(), &root).unwrap(), PathBuf::from("/etc/my.cnf.d"));
+        assert_eq!(my_dropin_dir(&arch(), &root).unwrap(), PathBuf::from("/etc/my.cnf.d"));
+        // Debian's my.cnf wins over a stray /etc/my.cnf there (release 0.1 order); RHEL/Arch read /etc/my.cnf first
+        assert_eq!(my_cnf_candidates(&debian()), vec!["/etc/mysql/my.cnf", "/etc/my.cnf"]);
+        assert_eq!(my_cnf_candidates(&rocky()), vec!["/etc/my.cnf", "/etc/mysql/my.cnf"]);
+        assert_eq!(my_cnf_candidates(&arch()), vec!["/etc/my.cnf", "/etc/mysql/my.cnf"]);
+        let root = tree("my-none", &[]);
+        assert_eq!(my_dropin_dir(&rocky(), &root).unwrap_err(), "MariaDB's my.cnf was not found.");
+        let root = tree("my-noinc", &[("/etc/my.cnf", "[mysqld]\n")]);
+        assert!(my_dropin_dir(&arch(), &root).unwrap_err().contains("includes no configuration directory"));
+    }
+
+    #[test]
+    fn mariadb_paths_per_family() {
+        // socket (API default), TLS dir of remote access
+        assert_eq!(debian().mariadb_socket(), "/run/mysqld/mysqld.sock");
+        assert_eq!(rocky().mariadb_socket(), "/var/lib/mysql/mysql.sock"); // @@socket on rpm.mariadb.org 10.11
+        assert_eq!(arch().mariadb_socket(), "/run/mysqld/mysqld.sock");
+        assert_eq!(debian().mysql_tls_dir(), "/etc/mysql/cockpit-ssl");
+        assert_eq!(rocky().mysql_tls_dir(), "/etc/my.cnf.d/cockpit-ssl");
+        assert_eq!(arch().mysql_tls_dir(), "/etc/my.cnf.d/cockpit-ssl");
+    }
+
+    #[test]
+    fn postgres_debian_highest_cluster() {
+        let root = tree(
+            "pg-deb",
+            &[("/etc/postgresql/14/main/postgresql.conf", ""), ("/etc/postgresql/16/main/postgresql.conf", ""), ("/etc/postgresql/17/other/postgresql.conf", "")],
+        );
+        let pg = pg_locate(&debian(), &root).unwrap();
+        assert_eq!(
+            pg,
+            PgServer {
+                version: "16".into(),
+                conf_dir: "/etc/postgresql/16/main".into(),
+                data_dir: "/var/lib/postgresql/16/main".into(),
+                bin_dir: "/usr/lib/postgresql/16/bin".into(),
+                unit: "postgresql@16-main".into(),
+                log: PgLog::File("/var/log/postgresql/postgresql-16-main.log".into()),
+                tls_dir: "/etc/postgresql/cockpit-ssl".into(),
+                split_conf: true,
+            }
+        );
+        assert_eq!(
+            pg_check_args(&pg),
+            ["-u", "postgres", "--", "/usr/lib/postgresql/16/bin/postgres", "--config-file=/etc/postgresql/16/main/postgresql.conf", "-C", "data_directory"]
+        );
+        assert_eq!(pg_locate(&debian(), &tree("pg-deb-none", &[])).unwrap_err(), "PostgreSQL is not installed.");
+        assert!(pg_locate(&debian(), &tree("pg-deb-empty", &[("/etc/postgresql/16/README", "")])).unwrap_err().starts_with("No PostgreSQL cluster"));
+    }
+
+    #[test]
+    fn postgres_rhel_appstream_and_pgdg() {
+        let root = tree("pg-rhel", &[("/usr/bin/postgres", ""), ("/var/lib/pgsql/data/PG_VERSION", "16\n"), ("/var/lib/pgsql/data/postgresql.conf", "")]);
+        let pg = pg_locate(&rocky(), &root).unwrap();
+        assert_eq!(
+            pg,
+            PgServer {
+                version: "16".into(),
+                conf_dir: "/var/lib/pgsql/data".into(),
+                data_dir: "/var/lib/pgsql/data".into(),
+                bin_dir: "/usr/bin".into(),
+                unit: "postgresql".into(),
+                log: PgLog::Dir("/var/lib/pgsql/data/log".into()),
+                tls_dir: "/var/lib/pgsql/cockpit-ssl".into(),
+                split_conf: false,
+            }
+        );
+        assert_eq!(pg_check_args(&pg), ["-u", "postgres", "--", "/usr/bin/postgres", "-D", "/var/lib/pgsql/data", "-C", "data_directory"]);
+        // PGDG (postgresql16-server …): versioned data directory, binaries and unit; the highest initialised one
+        let root = tree(
+            "pg-pgdg",
+            &[("/usr/pgsql-15/bin/postgres", ""), ("/var/lib/pgsql/15/data/PG_VERSION", "15\n"), ("/usr/pgsql-17/bin/postgres", ""), ("/var/lib/pgsql/17/data/PG_VERSION", "17\n"), ("/var/lib/pgsql/18/data/README", "")],
+        );
+        let pg = pg_locate(&rocky(), &root).unwrap();
+        assert_eq!((pg.version.as_str(), pg.unit.as_str()), ("17", "postgresql-17"));
+        assert_eq!(pg.data_dir, PathBuf::from("/var/lib/pgsql/17/data"));
+        assert_eq!(pg.bin_dir, PathBuf::from("/usr/pgsql-17/bin"));
+        assert_eq!(pg.log, PgLog::Dir("/var/lib/pgsql/17/data/log".into()));
+        assert_eq!(pg.tls_dir, PathBuf::from("/var/lib/pgsql/cockpit-ssl"));
+        // installed, no cluster yet / not installed
+        let e = pg_locate(&rocky(), &tree("pg-rhel-noinit", &[("/usr/bin/postgres", "")])).unwrap_err();
+        assert!(e.starts_with("No PostgreSQL cluster (/var/lib/pgsql/data) was found"), "{e}");
+        assert_eq!(pg_locate(&rocky(), &tree("pg-rhel-none", &[])).unwrap_err(), "PostgreSQL is not installed.");
+    }
+
+    #[test]
+    fn postgres_arch() {
+        let root = tree("pg-arch", &[("/usr/bin/postgres", ""), ("/var/lib/postgres/data/PG_VERSION", "18\n")]);
+        let pg = pg_locate(&arch(), &root).unwrap();
+        assert_eq!(
+            pg,
+            PgServer {
+                version: "18".into(),
+                conf_dir: "/var/lib/postgres/data".into(),
+                data_dir: "/var/lib/postgres/data".into(),
+                bin_dir: "/usr/bin".into(),
+                unit: "postgresql".into(),
+                log: PgLog::Journal("postgresql".into()),
+                tls_dir: "/var/lib/postgres/cockpit-ssl".into(),
+                split_conf: false,
+            }
+        );
+        // the PGDG layout is a RHEL thing
+        let root = tree("pg-arch-pgdg", &[("/usr/pgsql-17/bin/postgres", ""), ("/var/lib/pgsql/17/data/PG_VERSION", "17\n")]);
+        assert_eq!(pg_locate(&arch(), &root).unwrap_err(), "PostgreSQL is not installed.");
+        // a broken PG_VERSION is not a cluster
+        let root = tree("pg-arch-bad", &[("/usr/bin/postgres", ""), ("/var/lib/postgres/data/PG_VERSION", "../x\n")]);
+        assert!(pg_locate(&arch(), &root).is_err());
+    }
+
+    #[test]
+    fn postgres_logs() {
+        let d = tree("pg-logs", &[("/log/postgresql-Sun.log", "a"), ("/log/postgresql-Mon.log", "b"), ("/log/notes.txt", "c")]);
+        let dir = at(&d, "/log");
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(dir.join("postgresql-Sun.log")).unwrap().set_modified(old).unwrap();
+        assert_eq!(newest_log(&dir), Some(dir.join("postgresql-Mon.log")));
+        assert_eq!(newest_log(&at(&d, "/nothing")), None);
+        // RHEL logging_collector file and Arch journal (-o cat) lines, as recorded: default prefix '%m [%p] '
+        let rhel = "2026-12-07 12:41:01.935 UTC [1398] LOG:  duration: 206.207 ms  statement: SELECT pg_sleep(0.2), 'wp7-slow-marker'\n";
+        let e = dt::parse_pg_slow(rhel, 5);
+        assert_eq!((e.len(), e[0].sql.as_str(), e[0].time_text.as_deref()), (1, "SELECT pg_sleep(0.2), 'wp7-slow-marker'", Some("2026-12-07 12:41:01.935 UTC")));
+        assert!((e[0].query_time - 0.206207).abs() < 1e-9);
+        assert_eq!(tail_bytes("line1\nline2\nline3\n", 8), "line3\n");
+        assert_eq!(tail_bytes("abc\n", 100), "abc\n");
+        assert_eq!(tail_bytes("ééé\nx\n", 4), "x\n");
+    }
+
+    #[test]
+    fn remote_firewall_gate() {
+        // the release-0.1 texts stay for ufw (Debian, Arch)
+        assert_eq!(
+            firewall_refusal(None, FirewallKind::Ufw).unwrap(),
+            "ufw is not installed: remote database access relies on the firewall (System → Packages → Ufw)."
+        );
+        assert!(firewall_refusal(None, FirewallKind::Firewalld).unwrap().starts_with("firewalld is not installed"));
+        for b in [FirewallKind::Ufw, FirewallKind::Firewalld] {
+            assert!(firewall_refusal(Some(false), b).unwrap().starts_with("The firewall is off"));
+            assert_eq!(firewall_refusal(Some(true), b), None);
+        }
+        let t = |id: &str, port: &str, src: &str| firewall::Tagged { id: id.into(), port: port.into(), source: src.into() };
+        // ufw lists v4 and v6 rules apart; firewalld one rich rule each
+        let rules = [t("2", "3306/tcp", "203.0.113.7"), t("4", "3306/tcp", "2001:db8::1"), t("5", "3306/tcp", "203.0.113.7"), t("6", "5432/tcp", "198.51.100.0/24")];
+        assert_eq!(tagged_sources(&rules, 3306), vec!["2001:db8::1", "203.0.113.7"]);
+        assert_eq!(tagged_sources(&rules, 5432), vec!["198.51.100.0/24"]);
+        assert!(tagged_sources(&rules, 3307).is_empty());
+        assert_eq!(tag(DbEngine::Mariadb), "neximus-db-mariadb");
+        assert_eq!(tag(DbEngine::Postgres), "neximus-db-postgres");
+    }
+
+    #[test]
+    fn hba_on_the_rhel_default() {
+        // pg_hba.conf of `postgresql-setup --initdb` with the installer's PGSETUP_INITDB_OPTIONS (Arch's initdb
+        // writes the same lines): the panel's block goes after them and comes out cleanly
+        let base = "local   all             all                                     peer\nhost    all             all             127.0.0.1/32            scram-sha-256\nhost    all             all             ::1/128                 scram-sha-256\nlocal   replication     all                                     peer\n";
+        let e = [HbaEntry { db: "shop".into(), user: "shop_app".into(), source: "203.0.113.7/32".into() }];
+        let with = dt::hba_rewrite(base, &e);
+        assert!(with.starts_with(base));
+        assert!(with.ends_with("# BEGIN cockpit (managed by Neximus Cockpit: remote database access)\nhostssl\t\"shop\"\t\"shop_app\"\t203.0.113.7/32\tscram-sha-256\n# END cockpit\n"));
+        let without = dt::hba_rewrite(&with, &[]);
+        assert_eq!(without.trim_end(), base.trim_end());
+        assert_eq!(dt::hba_rewrite(&without, &e), with);
     }
 
     #[test]

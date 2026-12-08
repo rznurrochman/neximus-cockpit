@@ -322,6 +322,7 @@ export type DbRemote = {
 	rules: { source: string; users: string[] }[];
 	firewall_ok: boolean;
 	firewall_active?: boolean;
+	firewall_backend?: 'ufw' | 'firewalld';
 	public_host?: string | null;
 	restart_required: boolean;
 };
@@ -408,11 +409,66 @@ export type Stats = {
 };
 
 export type Service = {
+	/** logical name (stable across distributions): nginx, php8.3-fpm, firewall, redis-server ... */
 	name: string;
 	label: string;
+	/** the real systemd unit on this server (firewalld, php83-php-fpm, valkey ...) */
+	unit?: string;
 	active: 'active' | 'inactive' | 'failed' | 'missing';
 	enabled: boolean;
 	controllable: boolean;
+};
+
+// ---- platform (GET /api/system/platform; backend/crates/proto/src/platform.rs, docs/PLATFORMS.md)
+
+export type PlatformFamily = 'debian' | 'rhel' | 'arch';
+export type PlatformFeature =
+	| 'redis_migration'
+	| 'openlitespeed'
+	| 'lsphp'
+	| 'apache'
+	| 'firewall_limit'
+	| 'aapanel_in_place'
+	| 'auto_security_updates'
+	| 'selinux'
+	| 'ftp_native'
+	| 'php_any_version'
+	| 'package_hold';
+export type SelinuxMode = 'disabled' | 'permissive' | 'enforcing';
+/** an installed PHP build: id = version (Debian/RHEL) or "current" | "legacy" (Arch), version = real x.y */
+export type PhpSlot = { id: string; version: string };
+export type HostFacts = { systemd: number; selinux: SelinuxMode; cgroup_v2: boolean; php_slots: PhpSlot[]; kernel: string };
+export type FtpMode =
+	| { mode: 'native'; unit: string; conf: 'debian_conf_dir' | 'single_file' }
+	| { mode: 'container'; unit: string; image: string; conf: 'debian_conf_dir' | 'single_file' };
+export type PlatformInfo = {
+	family: PlatformFamily;
+	/** ubuntu, debian, rocky, almalinux, rhel, centos, arch */
+	id: string;
+	id_like: string[];
+	version_id: string;
+	major: number;
+	codename: string | null;
+	/** CentOS Stream */
+	stream: boolean;
+	pretty: string;
+	/** false: an unsupported distribution forced at install time (or not recognised) */
+	supported: boolean;
+	unsupported_reason: string | null;
+	pkg: 'apt' | 'dnf' | 'pacman';
+	firewall: 'ufw' | 'firewalld';
+	auto_updates: 'unattended' | 'dnf_automatic' | 'notify_only';
+	php: 'sury' | 'remi_scl' | 'arch';
+	ftp: FtpMode;
+	web_user: string;
+	selinux_applicable: boolean;
+	features: Record<PlatformFeature, boolean>;
+	/** logical service name → systemd unit */
+	units: Record<string, string>;
+	/** PHP versions offered on this platform (Arch: the installed slots) */
+	php_versions: string[];
+	/** probed by the root agent; null while it has not answered */
+	facts: HostFacts | null;
 };
 
 export type Dashboard = {
@@ -584,8 +640,10 @@ export type WebmailOverview = {
 export type MailAlias = { address: string; goto: string[]; active: boolean };
 export type MailDnsRecord = { type: string; name: string; content: string; present: boolean };
 
-export type FirewallRule = { number: number; to: string; action: string; from: string; comment: string | null };
-export type Firewall = { installed: boolean; active: boolean; rules: FirewallRule[] };
+/** `id` (firewalld): send it back with the number when deleting; ufw rules may have none */
+export type FirewallRule = { number: number; id?: string; to: string; action: string; from: string; comment: string | null };
+/** `backend` / `supports_limit` come with the firewalld port (absent = ufw) */
+export type Firewall = { installed: boolean; active: boolean; rules: FirewallRule[]; backend?: 'ufw' | 'firewalld'; supports_limit?: boolean };
 
 export type AuditEntry = {
 	id: number;
@@ -649,7 +707,7 @@ export type WafOverview = {
 };
 export type WafEvent = { time: number; ip: string; site: string; host: string; method: string; uri: string; reason: string; status: number; ua: string };
 
-export const F2B_JAILS = ['sshd', 'cockpit-panel', 'cockpit-waf', 'nginx-limit-req', 'nginx-botsearch', 'pure-ftpd', 'postfix', 'dovecot', 'recidive'] as const;
+export const F2B_JAILS = ['sshd', 'neximus-panel', 'neximus-waf', 'nginx-limit-req', 'nginx-botsearch', 'pure-ftpd', 'postfix', 'dovecot', 'recidive'] as const;
 export type F2bJail = { name: string; enabled: boolean; maxretry?: number | null; findtime?: number | null; bantime?: number | null };
 export type F2bSettings = { bantime: number; findtime: number; maxretry: number; ignoreip: string[]; jails: F2bJail[] };
 export type F2bJailState = { name: string; enabled: boolean; currently_banned: number; total_banned: number; banned_ips: string[] };
@@ -730,7 +788,15 @@ export type MonStack = {
 	net_rx_bps: number | null;
 	net_tx_bps: number | null;
 };
-export type Monitor = { interval: number; time: number; host: { cores: number; mem_total: number }; containers: MonContainer[]; stacks: MonStack[] };
+export type Monitor = {
+	interval: number;
+	time: number;
+	host: { cores: number; mem_total: number };
+	containers: MonContainer[];
+	stacks: MonStack[];
+	/** cgroup v1 host: why CPU/memory/disk/process figures are missing (English text, translated by the UI) */
+	metrics_unavailable?: string;
+};
 export type AlertOverride = { cpu_pct?: number | null; mem_pct?: number | null; disabled?: boolean };
 export type ContainerAlerts = {
 	enabled: boolean;
@@ -1422,7 +1488,7 @@ export type AppSettings = {
 	shell: boolean;
 	workdir: string;
 	port: number;
-	/** 'socket': the app listens on $SOCKET = /run/cockpit-apps/<site>/app.sock (no port to hijack) */
+	/** 'socket': the app listens on $SOCKET = /run/neximus-apps/<site>/app.sock (no port to hijack) */
 	listen?: 'port' | 'socket';
 	env: AppEnvVar[];
 	build: string | null;

@@ -31,7 +31,7 @@ pattern!(re_mode, r"^[0-7]{3,4}$");
 pattern!(re_hash, r"^\$[0-9a-z]{1,2}\$[./A-Za-z0-9$]{8,120}$");
 
 pub const RESERVED_USERNAMES: &[&str] = &[
-    "root", "admin", "cockpit", "www", "www_data", "nginx", "mysql", "postgres", "ftp", "daemon", "nobody", "system",
+    "root", "admin", "cockpit", "neximus", "www", "www_data", "nginx", "mysql", "postgres", "ftp", "daemon", "nobody", "system",
 ];
 
 pub fn username(v: &str) -> V {

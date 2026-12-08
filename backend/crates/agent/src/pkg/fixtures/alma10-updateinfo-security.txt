@@ -1,0 +1,8 @@
+ALSA-2026:100681 Important/Sec. expat-2.7.3-2.el10_3.8.x86_64
+ALSA-2026:99624  Important/Sec. krb5-libs-1.21.3-11.el10_3.2.x86_64
+ALSA-2026:106119 Moderate/Sec.  libmodulemd-2.15.0-13.el10_3.x86_64
+ALSA-2026:107640 Moderate/Sec.  python3-3.12.16-3.el10_3.x86_64
+ALSA-2026:107640 Moderate/Sec.  python3-libs-3.12.16-3.el10_3.x86_64
+ALSA-2026:104829 Important/Sec. sqlite-libs-3.46.1-7.el10_3.x86_64
+ALSA-2026:100486 Important/Sec. vim-data-2:9.1.083-26.el10_3.noarch
+ALSA-2026:100486 Important/Sec. vim-minimal-2:9.1.083-26.el10_3.x86_64

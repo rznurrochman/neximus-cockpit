@@ -7,7 +7,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use cockpit_proto::security::{F2bJail, F2bSettings, WafGlobal, WafMode, WafSite, F2B_JAILS};
+use cockpit_proto::security::{f2b_jail_name, F2bJail, F2bSettings, WafGlobal, WafMode, WafSite, F2B_JAILS};
 use cockpit_proto::{Component, Op};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -57,6 +57,10 @@ async fn load_json<T: serde::de::DeserializeOwned + Default>(state: &AppState, k
 
 /// Stored Fail2ban settings with every known jail present (new jails appear switched off).
 pub fn normalize_f2b(mut s: F2bSettings) -> F2bSettings {
+    // settings saved before release 0.2 name the panel's jails "cockpit-*"
+    for j in s.jails.iter_mut() {
+        j.name = f2b_jail_name(&j.name).to_string();
+    }
     s.jails.retain(|j| F2B_JAILS.contains(&j.name.as_str()));
     for name in F2B_JAILS {
         if !s.jails.iter().any(|j| j.name == *name) {
@@ -218,7 +222,7 @@ struct BanBody {
 
 async fn f2b_ban(State(state): State<AppState>, user: CurrentUser, Json(b): Json<BanBody>) -> AppResult<StatusCode> {
     user.require_admin()?;
-    let jail = b.jail.filter(|j| !j.is_empty()).ok_or_else(|| AppError::bad("Choose a jail."))?;
+    let jail = b.jail.filter(|j| !j.is_empty()).map(|j| f2b_jail_name(&j).to_string()).ok_or_else(|| AppError::bad("Choose a jail."))?;
     state.agent.call(&user.username, Op::Fail2banBan { jail: jail.clone(), ip: b.ip.clone() }).await?;
     auth::audit(&state, Some(&user), "security.ban", &b.ip, &jail, "").await;
     Ok(StatusCode::NO_CONTENT)
@@ -381,6 +385,20 @@ mod tests {
         assert_eq!(s.jails.len(), F2B_JAILS.len());
         assert_eq!(s.jails[0].name, "sshd");
         assert!(s.check().is_ok());
+        // saved by release 0.1: the old jail names keep their settings under the new names
+        let old = F2bSettings {
+            jails: vec![
+                F2bJail { name: "cockpit-panel".into(), enabled: false, maxretry: Some(3), findtime: None, bantime: None },
+                F2bJail { name: "cockpit-waf".into(), enabled: false, maxretry: None, findtime: None, bantime: None },
+            ],
+            ..Default::default()
+        };
+        let s = normalize_f2b(old);
+        assert_eq!(s.jails.len(), F2B_JAILS.len());
+        let panel = s.jails.iter().find(|j| j.name == "neximus-panel").unwrap();
+        assert!(!panel.enabled && panel.maxretry == Some(3));
+        assert!(!s.jails.iter().find(|j| j.name == "neximus-waf").unwrap().enabled);
+        assert!(s.jails.iter().all(|j| !j.name.starts_with("cockpit")));
         assert_eq!(waf_of("{}")["mode"], "off");
         assert_eq!(waf_of("garbage")["paranoia"], 1);
     }

@@ -1,10 +1,14 @@
 //! Phase 12 F9: app sites. The service unit + environment file of each app, its builds (transient sandboxed units)
 //! and the runtimes (Node.js official binaries per major version, Python virtualenv support from the distro).
+//! Every family (docs/PLATFORMS.md): the unit and the build's systemd-run properties follow the host's systemd
+//! (RHEL 8 = 239, see `apprun::adapt`); Python venv support is python3.X-venv on Debian and part of the
+//! interpreter's packages on RHEL / Arch. SELinux: new runtime, socket and build output files are relabelled.
 use crate::cmd::cmd;
 use crate::fsx;
 use crate::log::Log;
 use crate::sys::{self, R};
 use cockpit_proto::apprun::{self as ar, AppRuntime, AppSpec};
+use cockpit_proto::platform::{Family, HostFacts};
 use cockpit_proto::spec::{SiteKind, SiteSpec};
 use cockpit_proto::{paths, AppAction};
 use serde_json::{json, Value};
@@ -28,6 +32,15 @@ fn unit(name: &str) -> String {
 
 async fn systemctl(args: &[&str]) -> R<String> {
     cmd("systemctl").args(args).timeout(120).ok().await
+}
+
+/// The running systemd's version (`HostFacts::systemd`; 0 = unknown: units are rendered for systemd ≥ 249, the
+/// behaviour before the port). Asked each time: systemd may have been upgraded (it re-executes) since the start.
+async fn systemd_version() -> u32 {
+    match cmd("systemctl").arg("--version").timeout(15).output().await {
+        Ok(o) => HostFacts::parse_systemd_version(&o.stdout),
+        Err(_) => 0,
+    }
 }
 
 fn runtime_ready(app: &AppSpec) -> R<()> {
@@ -60,7 +73,7 @@ pub async fn apply(site: &SiteSpec) -> R<Vec<String>> {
         crate::files::ensure_site_dir(&site.owner, &format!("{base}/{wd}"), None).await?;
     }
     crate::files::ensure_site_dir(&site.owner, &format!("{base}/.home"), None).await?;
-    let unit_text = ar::render_unit(&site.owner, &site.name, app)?;
+    let unit_text = ar::render_unit(&site.owner, &site.name, app, systemd_version().await)?;
     let env_text = ar::render_env(app);
     let unit_p = ar::unit_path(&site.name);
     let env_p = ar::env_path(&site.name);
@@ -110,6 +123,99 @@ async fn restore(unit_p: &str, old_unit: Option<Vec<u8>>, env_p: &str, old_env: 
     let _ = systemctl(&["daemon-reload"]).await;
 }
 
+// ------------------------------------------------------------------ socket mode: root's link for nginx (review L5)
+
+fn cname(s: &str) -> R<std::ffi::CString> {
+    std::ffi::CString::new(s).map_err(|_| "Invalid name.".to_string())
+}
+
+/// Link the app's socket (`<RUN_DIR>/<site>/app.sock`, made by the app as the tenant) to `<RUN_DIR>/<site>.sock`,
+/// where nginx connects. Everything by descriptor: the site folder is opened without following a symlink, the entry
+/// is linked with linkat (no follow), and the LINK — in root's folder, which the tenant cannot change — must be a
+/// socket owned by the folder's owner (the tenant); otherwise it is removed. Ok(false): no socket (yet).
+pub fn link_socket_in(run_dir: &Path, site: &str) -> R<bool> {
+    use std::os::fd::AsRawFd;
+    cockpit_proto::validate::slug(site)?;
+    let run = crate::tsafe::open_dir_under(run_dir, run_dir)?;
+    let rst = crate::tsafe::fstat(&run)?;
+    if rst.st_mode & 0o022 != 0 || (rst.st_uid != 0 && rst.st_uid != unsafe { libc::geteuid() }) {
+        return Err(format!("{} must belong to root and not be writable by others.", run_dir.display()));
+    }
+    let dir = crate::tsafe::openat_dir(&run, site)?;
+    let owner = crate::tsafe::fstat(&dir)?.st_uid;
+    let is_sock = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFSOCK;
+    let Some(src) = crate::tsafe::stat_at(&dir, "app.sock")? else { return Ok(false) };
+    if !is_sock(&src) || src.st_uid != owner {
+        return Err(format!("{}/{site}/app.sock is not the app's socket (a link or a file of someone else): not used.", run_dir.display()));
+    }
+    let name = format!("{site}.sock");
+    if let Some(cur) = crate::tsafe::stat_at(&run, &name)? {
+        if is_sock(&cur) && cur.st_ino == src.st_ino && cur.st_dev == src.st_dev && cur.st_uid == owner {
+            return Ok(true);
+        }
+    }
+    let tmp = format!(".{site}.sock.new");
+    let (tmp_c, name_c, app_c) = (cname(&tmp)?, cname(&name)?, cname("app.sock")?);
+    unsafe {
+        libc::unlinkat(run.as_raw_fd(), tmp_c.as_ptr(), 0);
+    }
+    if unsafe { libc::linkat(dir.as_raw_fd(), app_c.as_ptr(), run.as_raw_fd(), tmp_c.as_ptr(), 0) } != 0 {
+        return Err(format!("link {site}.sock: {}", std::io::Error::last_os_error()));
+    }
+    // whatever got linked is checked now, where the tenant cannot swap it any more
+    let ok = crate::tsafe::stat_at(&run, &tmp)?.is_some_and(|st| is_sock(&st) && st.st_uid == owner && owner != 0);
+    if !ok {
+        unsafe {
+            libc::unlinkat(run.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+        return Err(format!("{}/{site}/app.sock changed while it was linked: not used.", run_dir.display()));
+    }
+    if unsafe { libc::renameat(run.as_raw_fd(), tmp_c.as_ptr(), run.as_raw_fd(), name_c.as_ptr()) } != 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(run.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+        return Err(format!("{name}: {e}"));
+    }
+    Ok(true)
+}
+
+pub fn link_socket(site: &str) -> R<bool> {
+    link_socket_in(Path::new(ar::RUN_DIR), site)
+}
+
+/// `neximus-agent app-socket-link <site> [--wait SECS]` (the unit's ExecStartPost, as root): waits for the app's
+/// socket, then links it. Exit 0 also when it is not there in time (the periodic check links it later).
+pub async fn link_socket_cli(args: &[String]) -> i32 {
+    let Some(site) = args.first() else {
+        eprintln!("usage: neximus-agent app-socket-link <site> [--wait SECS]");
+        return 2;
+    };
+    let wait: u64 = match args.get(1).map(String::as_str) {
+        Some("--wait") => args.get(2).and_then(|v| v.parse().ok()).unwrap_or(30).min(600),
+        _ => 0,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+    loop {
+        match link_socket(site) {
+            Ok(true) => return 0,
+            Ok(false) if std::time::Instant::now() < deadline => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Ok(false) => {
+                eprintln!("app-socket-link {site}: the app has not created its socket yet");
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("app-socket-link {site}: {e}");
+                return 1;
+            }
+        }
+    }
+}
+
+fn unlink_socket(site: &str) {
+    let _ = std::fs::remove_file(ar::proxy_socket_path(site));
+}
+
 /// Stop, disable and delete an app's unit + environment file (no-op when the site never was an app).
 pub async fn remove(name: &str) -> R<bool> {
     let unit_p = ar::unit_path(name);
@@ -124,23 +230,28 @@ pub async fn remove(name: &str) -> R<bool> {
     let _ = fsx::remove_if_exists(Path::new(&env_p));
     let _ = fsx::remove_if_exists(Path::new(&ar::tmpfiles_path(name)));
     let _ = std::fs::remove_dir_all(ar::socket_dir(name));
+    unlink_socket(name);
     let _ = systemctl(&["daemon-reload"]).await;
     let _ = systemctl(&["reset-failed", &u]).await;
     Ok(true)
 }
 
-/// Socket mode: /etc/tmpfiles.d/cockpit-app-<site>.conf (the folder comes back at every boot) + the folder now.
+/// Socket mode: /etc/tmpfiles.d/neximus-app-<site>.conf (the folder comes back at every boot) + the folder now.
 /// Port mode: both removed.
 async fn socket_dir_apply(owner: &str, site: &str, mode: ar::ListenMode) -> R<()> {
     let tf = ar::tmpfiles_path(site);
     if mode == ar::ListenMode::Port {
         let _ = fsx::remove_if_exists(Path::new(&tf));
         let _ = std::fs::remove_dir_all(ar::socket_dir(site));
+        unlink_socket(site);
         return Ok(());
     }
     let web = crate::web::detect_ctx().await.web_user;
     fsx::write_atomic(Path::new(&tf), ar::render_tmpfiles(owner, site, &web).as_bytes(), 0o644, Some((0, 0))).map_err(|e| format!("{tf}: {e}"))?;
+    // the parent through fsx (labelled on SELinux hosts); systemd-tmpfiles makes the site's folder
+    fsx::ensure_dir(Path::new(ar::RUN_DIR), 0o755, Some((0, 0))).map_err(|e| format!("{}: {e}", ar::RUN_DIR))?;
     cmd("systemd-tmpfiles").args(["--create", &tf]).ok().await.map_err(|e| format!("systemd-tmpfiles: {e}"))?;
+    fsx::selinux::relabel(Path::new(&ar::socket_dir(site))).await;
     Ok(())
 }
 
@@ -339,6 +450,15 @@ pub async fn ports(apps: &[(String, u16)], enforce: bool) -> R<Value> {
             ss = ss_listeners().await;
         }
     }
+    // socket-mode apps: root's link for nginx follows the socket the app made last (security review L5)
+    let mut sockets = Vec::new();
+    for (n, _) in apps {
+        if Path::new(&ar::socket_dir(n)).is_dir() {
+            if let Err(e) = link_socket(n) {
+                sockets.push(json!({ "app": n, "error": e }));
+            }
+        }
+    }
     let out: Vec<Value> = apps
         .iter()
         .map(|(n, p)| {
@@ -346,7 +466,7 @@ pub async fn ports(apps: &[(String, u16)], enforce: bool) -> R<Value> {
             json!({ "name": n, "port": p, "owner": owner, "pid": pid })
         })
         .collect();
-    Ok(json!({ "apps": out, "actions": actions }))
+    Ok(json!({ "apps": out, "actions": actions, "sockets": sockets }))
 }
 
 pub async fn status(name: &str, port: u16, health_path: Option<&str>) -> R<Value> {
@@ -424,12 +544,14 @@ pub async fn build(site: &SiteSpec, log: &Log) -> R<Value> {
         crate::files::ensure_site_dir(&site.owner, &format!("{base}/{wd}"), None).await?;
     }
     let started = std::time::Instant::now();
-    let unit_name = format!("cockpit-build-{}-{}", site.name, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-    let args = ar::build_args(&site.owner, &site.name, app, &unit_name)?;
+    let unit_name = format!("{}-build-{}-{}", paths::OS_PREFIX, site.name, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let args = ar::build_args(&site.owner, &site.name, app, &unit_name, systemd_version().await)?;
     log.line(format!("Building {} as {} (limits: {} MB, {} % CPU, {} s)", site.name, paths::linux_user(&site.owner), app.build_memory_mb, app.build_cpu_quota, app.build_timeout_s));
     log.line(format!("$ {}", app.build.as_deref().unwrap_or("")));
     let code = cmd("systemd-run").args(&args).timeout(app.build_timeout_s as u64 + 60).stream(log).await?;
     let secs = started.elapsed().as_secs();
+    // what the build wrote (node_modules, .venv, dist/...) gets the site's labels (no-op without SELinux)
+    fsx::selinux::relabel(Path::new(&ar::site_root(&site.owner, &site.name))).await;
     if code != 0 {
         return Err(format!("The build failed (exit {code}) after {secs} s."));
     }
@@ -439,21 +561,52 @@ pub async fn build(site: &SiteSpec, log: &Log) -> R<Value> {
 
 // ------------------------------------------------------------------ runtimes
 
-fn python_versions() -> Vec<Value> {
+fn family() -> Family {
+    sys::platform().family
+}
+
+/// python3.X in /usr/bin (RHEL: the python3.X / python3X packages; Arch: the current python only).
+fn python_names() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/usr/bin") {
         let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         for n in names {
             let Some(v) = n.strip_prefix("python") else { continue };
-            if ar::check_python_version(v).is_err() {
-                continue;
+            if ar::check_python_version(v).is_ok() {
+                out.push(v.to_string());
             }
-            let venv = Path::new(&format!("/usr/lib/python{v}/ensurepip/__init__.py")).exists();
-            out.push(json!({ "version": v, "venv": venv }));
         }
     }
     out
+}
+
+/// Can python3.X create a virtualenv on this host?
+async fn venv_ok(v: &str) -> bool {
+    match ar::venv_probe(family(), v) {
+        ar::VenvProbe::File(f) => Path::new(&f).exists(),
+        ar::VenvProbe::Import => cmd(&format!("/usr/bin/python{v}")).args(["-I", "-c", ar::VENV_PROBE]).timeout(30).output().await.map(|o| o.ok()).unwrap_or(false),
+    }
+}
+
+async fn python_versions() -> Vec<Value> {
+    let mut out = Vec::new();
+    for v in python_names() {
+        let venv = venv_ok(&v).await;
+        out.push(json!({ "version": v, "venv": venv }));
+    }
+    out
+}
+
+/// The package that owns /usr/bin/python3.X (RHEL rpm, Arch pacman; Debian: not needed).
+async fn python_owner(v: &str) -> Option<String> {
+    let bin = format!("/usr/bin/python{v}");
+    let out = match family() {
+        Family::Debian => return None,
+        Family::Rhel => cmd("rpm").args(["-qf", "--qf", "%{NAME}\n", &bin]).timeout(30).ok().await,
+        Family::Arch => cmd("pacman").args(["-Qqo", &bin]).timeout(30).ok().await,
+    };
+    out.ok().and_then(|o| o.lines().next().map(|l| l.trim().to_string())).filter(|o| !o.is_empty() && !o.contains(' '))
 }
 
 fn node_versions() -> Vec<String> {
@@ -463,7 +616,7 @@ fn node_versions() -> Vec<String> {
 }
 
 pub async fn runtimes() -> R<Value> {
-    Ok(json!({ "node": node_versions(), "node_available": ar::NODE_VERSIONS, "python": python_versions(), "arch": ar::node_arch() }))
+    Ok(json!({ "node": node_versions(), "node_available": ar::NODE_VERSIONS, "python": python_versions().await, "arch": ar::node_arch() }))
 }
 
 pub async fn runtime_install(runtime: AppRuntime, version: &str, log: &Log) -> R<Value> {
@@ -478,17 +631,36 @@ pub async fn runtime_install(runtime: AppRuntime, version: &str, log: &Log) -> R
 async fn python_venv_install(v: &str, log: &Log) -> R<Value> {
     ar::check_python_version(v)?;
     if !Path::new(&format!("/usr/bin/python{v}")).exists() {
-        return Err(format!("Python {v} is not installed on this server (available: {}).", python_versions().iter().filter_map(|p| p["version"].as_str().map(|s| s.to_string())).collect::<Vec<_>>().join(", ")));
+        return Err(format!("Python {v} is not installed on this server (available: {}).", python_names().join(", ")));
     }
-    if Path::new(&format!("/usr/lib/python{v}/ensurepip/__init__.py")).exists() {
-        log.line(format!("python{v}-venv is already installed"));
+    if family() == Family::Debian {
+        // unchanged since release 0.2: python3.X-venv through apt
+        if venv_ok(v).await {
+            log.line(format!("python{v}-venv is already installed"));
+            return Ok(json!({ "runtime": "python", "version": v, "installed": true }));
+        }
+        let pkg = format!("python{v}-venv");
+        log.line(format!("Installing {pkg}"));
+        let _apt = crate::services::APT.lock().await;
+        let _hold = crate::services::HoldServices::on(true);
+        crate::services::apt_pub(&["install", &pkg]).stream_ok(log).await?;
         return Ok(json!({ "runtime": "python", "version": v, "installed": true }));
     }
-    let pkg = format!("python{v}-venv");
-    log.line(format!("Installing {pkg}"));
-    let _apt = crate::services::APT.lock().await;
-    let _hold = crate::services::HoldServices::on(true);
-    crate::services::apt_pub(&["install", &pkg]).stream_ok(log).await?;
+    // RHEL / Arch: venv is part of the interpreter's packages; only missing ensurepip wheels can be installed
+    if venv_ok(v).await {
+        log.line(format!("Python {v} can create virtual environments (venv is part of its packages)"));
+        return Ok(json!({ "runtime": "python", "version": v, "installed": true }));
+    }
+    let owner = python_owner(v).await;
+    let pkgs = ar::venv_packages(family(), v, owner.as_deref());
+    if pkgs.is_empty() {
+        return Err(format!("Python {v} cannot create virtual environments (ensurepip is missing) and its package is unknown: reinstall the package that provides /usr/bin/python{v}."));
+    }
+    log.line(format!("Python {v} cannot create virtual environments: installing {}", pkgs.join(" ")));
+    crate::pkg::install(&pkgs, log).await?;
+    if !venv_ok(v).await {
+        return Err(format!("Python {v} still cannot create virtual environments after installing {}: reinstall {}.", pkgs.join(" "), owner.unwrap_or_else(|| format!("python{v}"))));
+    }
     Ok(json!({ "runtime": "python", "version": v, "installed": true }))
 }
 
@@ -563,6 +735,8 @@ async fn node_install(major: &str, log: &Log) -> R<Value> {
     std::fs::rename(&unpack, &dir).map_err(|e| format!("{dir}: {e}"))?;
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = cmd("chmod").args(["-R", "go-w", &dir]).ok().await;
+    // unpacked under a temporary name: the policy's labels for the runtime folder (no-op without SELinux)
+    fsx::selinux::relabel(Path::new(&dir)).await;
     log.line(format!("Node.js {version} installed in {dir}"));
     Ok(json!({ "runtime": "node", "version": major, "full_version": version, "installed": true, "dir": dir }))
 }
@@ -570,6 +744,44 @@ async fn node_install(major: &str, log: &Log) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// security review L5: only a real socket of the folder's owner is linked where nginx connects; a symlink planted
+    /// as app.sock (to another tenant's socket) is refused and nothing is linked.
+    #[test]
+    fn socket_link_only_for_the_apps_own_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = std::env::temp_dir().join(format!("nx-l5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir_all(run.join("shop")).unwrap();
+        std::fs::create_dir_all(run.join("other")).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!link_socket_in(&run, "shop").unwrap(), "no socket yet");
+        let _l = std::os::unix::net::UnixListener::bind(run.join("shop/app.sock")).unwrap();
+        assert!(link_socket_in(&run, "shop").unwrap());
+        let a = std::fs::metadata(run.join("shop/app.sock")).unwrap();
+        let b = std::fs::symlink_metadata(run.join("shop.sock")).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!((a.ino(), b.file_type().is_symlink()), (b.ino(), false));
+        std::os::unix::net::UnixStream::connect(run.join("shop.sock")).unwrap();
+        assert!(link_socket_in(&run, "shop").unwrap(), "idempotent");
+        // the tenant replaces its socket with a symlink to another app's socket
+        let _o = std::os::unix::net::UnixListener::bind(run.join("other/app.sock")).unwrap();
+        std::fs::remove_file(run.join("shop/app.sock")).unwrap();
+        std::os::unix::fs::symlink(run.join("other/app.sock"), run.join("shop/app.sock")).unwrap();
+        let e = link_socket_in(&run, "shop").unwrap_err();
+        assert!(e.contains("not the app's socket"), "{e}");
+        // the link nginx uses still is the old (now dead) socket, never the other app's
+        let b2 = std::fs::symlink_metadata(run.join("shop.sock")).unwrap();
+        assert_eq!(b2.ino(), b.ino());
+        // a regular file is refused too; a symlinked site folder is not entered
+        std::fs::remove_file(run.join("shop/app.sock")).unwrap();
+        std::fs::write(run.join("shop/app.sock"), "x").unwrap();
+        assert!(link_socket_in(&run, "shop").is_err());
+        std::os::unix::fs::symlink(run.join("other"), run.join("evil")).unwrap();
+        assert!(link_socket_in(&run, "evil").is_err());
+        assert!(link_socket_in(&run, "../x").is_err());
+        std::fs::remove_dir_all(&run).unwrap();
+    }
 
     #[test]
     fn show_and_status_line() {

@@ -53,8 +53,12 @@ async fn versions(State(state): State<AppState>, user: CurrentUser) -> AppResult
     let installed: Vec<String> = v["installed"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let units: Vec<String> = installed.iter().map(|x| format!("php{x}-fpm")).collect();
     let st = state.agent.call(&user.username, Op::ServiceStatus { services: units }).await.unwrap_or(Value::Null);
-    // /etc/alternatives/php -> /usr/bin/php8.3
-    let cli = std::fs::read_link("/etc/alternatives/php").ok().and_then(|p| p.to_string_lossy().strip_prefix("/usr/bin/php").map(String::from));
+    // the agent knows the host's layout (Debian /etc/alternatives/php, RHEL /usr/local/bin/php, Arch slots); an
+    // older agent did not answer it: /etc/alternatives/php -> /usr/bin/php8.3
+    let cli = match v.get("cli_default") {
+        Some(c) => c.as_str().map(String::from),
+        None => std::fs::read_link("/etc/alternatives/php").ok().and_then(|p| p.to_string_lossy().strip_prefix("/usr/bin/php").map(String::from)),
+    };
     let mut out = Vec::new();
     for x in &installed {
         let sites: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM websites WHERE kind = 'php' AND php_version = ? AND engine != 'ols'").bind(x).fetch_one(&state.db).await?;
@@ -72,9 +76,21 @@ async fn versions(State(state): State<AppState>, user: CurrentUser) -> AppResult
         let sites: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM websites WHERE kind = 'php' AND php_version = ? AND engine = 'ols'").bind(x).fetch_one(&state.db).await?;
         out.push(json!({"version": x, "flavor": "lsphp", "fpm_running": ols_running, "sites": sites, "cli_default": false}));
     }
-    let mut available: Vec<Value> = phpdef::PHP_VERSIONS.iter().map(|v| json!({"version": v, "flavor": "fpm"})).collect();
-    available.extend(phpdef::LSPHP_VERSIONS.iter().map(|v| json!({"version": v, "flavor": "lsphp"})));
-    Ok(Json(json!({"versions": out, "available": available})))
+    Ok(Json(json!({"versions": out, "available": available_of(&v), "layout": v["layout"], "slots": v["slots"]})))
+}
+
+/// Installable versions: what the agent offers on this platform (RHEL: Remi's builds, Arch: the php / php-legacy
+/// slots, no LSPHP), else the static lists (Debian, as before the port).
+fn available_of(agent: &Value) -> Vec<Value> {
+    let list = |key: &str, fallback: &[&str]| -> Vec<String> {
+        match agent[key].as_array() {
+            Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            None => fallback.iter().map(|x| x.to_string()).collect(),
+        }
+    };
+    let mut available: Vec<Value> = list("available", phpdef::PHP_VERSIONS).into_iter().map(|v| json!({"version": v, "flavor": "fpm"})).collect();
+    available.extend(list("lsphp_available", phpdef::LSPHP_VERSIONS).into_iter().map(|v| json!({"version": v, "flavor": "lsphp"})));
+    available
 }
 
 /// The agent's PhpIni answer → the API shape (curated keys with metadata).
@@ -104,6 +120,8 @@ fn shape(v: &str, agent: &Value) -> Value {
         "php_version": agent["php_version"],
         "settings": settings,
         "cli_follows": agent["cli_follows"],
+        // Remi / Arch: FPM and CLI share php.ini and the scan dir
+        "shared_cli": agent["shared_cli"].as_bool().unwrap_or(false),
         "php_ini_path": agent["php_ini_path"],
         "fpm_running": agent["fpm_running"],
     })
@@ -268,5 +286,16 @@ mod tests {
         let mut bad = Map::new();
         bad.insert("auto_prepend_file".into(), json!("/tmp/x"));
         assert!(merge(&cur, &bad).is_err());
+    }
+
+    #[test]
+    fn available_versions() {
+        // Debian agent answer (static lists) and an older agent without the field: the same rows
+        let deb = json!({"installed": ["8.3"], "available": phpdef::PHP_VERSIONS, "lsphp": [], "lsphp_available": phpdef::LSPHP_VERSIONS});
+        assert_eq!(available_of(&deb), available_of(&json!({"installed": ["8.3"]})));
+        assert_eq!(available_of(&deb).len(), phpdef::PHP_VERSIONS.len() + phpdef::LSPHP_VERSIONS.len());
+        // Arch: the two slots, no LSPHP
+        let arch = json!({"installed": ["8.5"], "available": ["8.3", "8.5"], "lsphp_available": [], "layout": "arch"});
+        assert_eq!(available_of(&arch), [json!({"version": "8.3", "flavor": "fpm"}), json!({"version": "8.5", "flavor": "fpm"})]);
     }
 }

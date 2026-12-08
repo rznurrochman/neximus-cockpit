@@ -41,7 +41,7 @@ pub struct AppInput {
     pub start: Option<String>,
     pub shell: Option<bool>,
     pub workdir: Option<String>,
-    /// port (default) or Unix socket (/run/cockpit-apps/<site>/app.sock, env $SOCKET)
+    /// port (default) or Unix socket (/run/neximus-apps/<site>/app.sock, env $SOCKET)
     pub listen: Option<ListenMode>,
     /// Some(None) / "" = no build step
     #[serde(default, deserialize_with = "double_option")]
@@ -494,6 +494,13 @@ async fn check_ports(state: &AppState, reported: &mut std::collections::HashSet<
     let seen = state.agent.call("system", Op::AppPorts { apps, enforce: true }).await?;
     for a in seen["actions"].as_array().cloned().unwrap_or_default() {
         report_action(state, &a, reported).await;
+    }
+    // socket mode: an app.sock that is not the app's own socket is never linked for nginx (security review L5)
+    for s in seen["sockets"].as_array().cloned().unwrap_or_default() {
+        let (app, err) = (s["app"].as_str().unwrap_or("-"), s["error"].as_str().unwrap_or(""));
+        if reported.insert(format!("sock:{app}:{err}")) {
+            auth::audit(state, None, "app.socket_refused", app, err, "").await;
+        }
     }
     let socket_mode: std::collections::HashSet<String> =
         all.iter().filter(|r| serde_json::from_str::<AppSpec>(&r.2).map(|s| s.listen == ListenMode::Socket).unwrap_or(false)).map(|r| r.0.clone()).collect();

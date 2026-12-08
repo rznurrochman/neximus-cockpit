@@ -1,4 +1,4 @@
-//! Cron jobs: kept in the panel database, written as /etc/cron.d/cockpit-<linux user> by the agent; they run as
+//! Cron jobs: kept in the panel database, written as /etc/cron.d/neximus-<linux user> by the agent; they run as
 //! the owner's Linux user.
 use crate::auth::{self, CurrentUser, Feature};
 use crate::error::{AppError, AppResult, Check};
@@ -45,6 +45,26 @@ pub(crate) async fn sync(state: &AppState, actor: &str, owner_id: i64) -> AppRes
     let jobs = rows.into_iter().map(|r| CronEntry { id: r.id, schedule: r.schedule, command: r.command, enabled: r.enabled }).collect();
     state.agent.call(actor, Op::CronWrite { owner, jobs }).await?;
     Ok(())
+}
+
+/// Rewrite every owner's cron file once (security review X2: tenants' jobs now run under
+/// `setpriv --no-new-privs`; files written by an older release get it at the first start of this one).
+pub async fn resync_once(state: &AppState) {
+    const KEY: &str = "cron_files_nnp_v1";
+    if crate::db::setting(state, KEY).await.is_some() {
+        return;
+    }
+    let owners: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT owner_id FROM cron_jobs").fetch_all(&state.db).await.unwrap_or_default();
+    let mut ok = true;
+    for o in owners {
+        if let Err(e) = sync(state, "system", o).await {
+            tracing::warn!("cron resync of owner {o}: {}", e.message);
+            ok = false;
+        }
+    }
+    if ok {
+        let _ = crate::db::set_setting(state, KEY, "1").await;
+    }
 }
 
 async fn list(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {

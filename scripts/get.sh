@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Neximus Cockpit: download a release from GitHub, verify it and run the installer.
-# Ubuntu 22.04 / 24.04 or Debian 12, x86_64, as root.
+# Ubuntu 22.04 / 24.04, Debian 12, Rocky Linux / AlmaLinux / RHEL 8, 9, 10, CentOS Stream 9 / 10 or Arch Linux;
+# x86_64, as root.
 #
 #   curl -fsSL https://github.com/rznurrochman/neximus-cockpit/releases/latest/download/get.sh | sudo bash -s -- --admin-user andi
 #
@@ -39,10 +40,16 @@ main() {
     [ "$(uname -m)" = x86_64 ] || die "only x86_64 is supported (this machine: $(uname -m))"
     # shellcheck disable=SC1091
     . /etc/os-release 2>/dev/null || die "cannot read /etc/os-release"
-    case "${ID:-}-${VERSION_ID:-}" in
-        ubuntu-22.04|ubuntu-24.04|debian-12) ;;
-        *) die "supported: Ubuntu 22.04 / 24.04 and Debian 12 (this machine: ${PRETTY_NAME:-unknown})" ;;
+    # the same list as the installer (neximus-agent platform, docs/PLATFORMS.md), which checks again in detail
+    local vid=${VERSION_ID:-} os_ok=0
+    case "${ID:-}" in
+        ubuntu) case "$vid" in 22.04|24.04) os_ok=1 ;; esac ;;
+        debian) [ "$vid" = 12 ] && os_ok=1 ;;
+        rocky|almalinux|rhel) case "${vid%%.*}" in 8|9|10) os_ok=1 ;; esac ;;
+        centos) case "${vid%%.*}" in 9|10) os_ok=1 ;; esac ;;
+        arch) os_ok=1 ;;
     esac
+    [ "$os_ok" = 1 ] || die "supported: Ubuntu 22.04 / 24.04, Debian 12, Rocky Linux / AlmaLinux / RHEL 8, 9, 10, CentOS Stream 9 / 10, Arch Linux (this machine: ${PRETTY_NAME:-unknown})"
     case "$repo" in */*) ;; *) die "COCKPIT_REPO must look like owner/name" ;; esac
     [[ "$dir" = /* ]] || die "--dir must be an absolute path"
 
@@ -59,7 +66,6 @@ main() {
     fi
     [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || die "--version must look like v0.1.0"
     local ver=${version#v}
-    local name="cockpit-$ver-x86_64"
     local base="https://github.com/$repo/releases/download/$version"
 
     say "Neximus Cockpit $version from github.com/$repo"
@@ -67,8 +73,11 @@ main() {
     TMP_DIR=$(mktemp -d)
     trap 'rm -rf "${TMP_DIR:-}"' EXIT
     local tmp=$TMP_DIR
-    fetch "$base/$name.tar.gz" "$tmp/$name.tar.gz"
     fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS"
+    # the tarball is neximus-<version>-x86_64 since release 0.2 (cockpit-<version>-x86_64 before)
+    local name="neximus-$ver-x86_64"
+    grep -qE "  $name\.tar\.gz\$" "$tmp/SHA256SUMS" || name="cockpit-$ver-x86_64"
+    fetch "$base/$name.tar.gz" "$tmp/$name.tar.gz"
     (cd "$tmp" && grep -E "  $name\.tar\.gz\$" SHA256SUMS | sha256sum -c --quiet -) || die "checksum mismatch: the download is damaged or was changed"
     say "checksum ok"
 
@@ -77,7 +86,8 @@ main() {
     local dest="$dir/releases/$version"
     rm -rf "$dest.tmp" && mkdir -p "$dest.tmp"
     tar -xzf "$tmp/$name.tar.gz" -C "$dest.tmp" --no-same-owner
-    [ -x "$dest.tmp/$name/scripts/install.sh" ] && [ -x "$dest.tmp/$name/bin/cockpit" ] || die "the archive does not look like a Cockpit release"
+    [ -x "$dest.tmp/$name/scripts/install.sh" ] && { [ -x "$dest.tmp/$name/bin/neximus" ] || [ -x "$dest.tmp/$name/bin/cockpit" ]; } ||
+        die "the archive does not look like a Cockpit release"
     rm -rf "$dest" && mv "$dest.tmp/$name" "$dest" && rmdir "$dest.tmp"
     ln -sfn "$dest" "$dir/current"
     say "unpacked to $dest"
@@ -102,12 +112,20 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # need COMMAND PACKAGE: install the package when the command is missing (curl also needs the CA bundle)
 need() {
-    if command -v "$1" >/dev/null 2>&1 && { [ "$1" != curl ] || [ -e /etc/ssl/certs/ca-certificates.crt ]; }; then
+    if command -v "$1" >/dev/null 2>&1 && { [ "$1" != curl ] || [ -e /etc/ssl/certs/ca-certificates.crt ] || [ -e /etc/pki/tls/certs/ca-bundle.crt ]; }; then
         return 0
     fi
     say "installing $2"
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates "$2"; } >/dev/null </dev/null ||
-        die "could not install $2"
+    if command -v apt-get >/dev/null 2>&1; then
+        { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates "$2"; } >/dev/null </dev/null
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf -y -q install curl ca-certificates "$2" >/dev/null </dev/null
+    elif command -v pacman >/dev/null 2>&1; then
+        # Arch: no partial upgrades, an install is always a full upgrade
+        pacman -Syu --needed --noconfirm curl ca-certificates "$2" >/dev/null </dev/null
+    else
+        false
+    fi || die "could not install $2"
 }
 
 fetch() {

@@ -1,4 +1,4 @@
-//! Certificates: Let's Encrypt through certbot (cert names "cockpit-<name>"), imported ones in /etc/cockpit/ssl.
+//! Certificates: Let's Encrypt through certbot (cert names "cockpit-<name>"), imported ones in /etc/neximus/ssl.
 use crate::cmd::{cmd, is_active};
 use crate::fsx;
 use crate::log::Log;

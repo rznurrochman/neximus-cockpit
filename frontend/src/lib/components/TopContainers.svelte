@@ -9,11 +9,13 @@
 	let rows = $state<MonContainer[] | null>(null);
 	let cores = $state(1);
 	let by = $state<'cpu' | 'mem'>('cpu');
+	let unavailable = $state<string | null>(null);
 	onMount(() =>
 		liveMonitor(
 			(m) => {
 				rows = m.containers ?? [];
 				cores = m.host?.cores || 1;
+				unavailable = m.metrics_unavailable || null;
 			},
 			() => (rows ??= [])
 		)
@@ -40,6 +42,11 @@
 	</div>
 	{#if rows === null}
 		<div class="p-4 text-[13px] muted">{t('Loading…')}</div>
+	{:else if unavailable}
+		<div class="p-4 text-[13px]">
+			<div class="font-medium text-amber-700 dark:text-amber-300">{t('Container metrics unavailable')}</div>
+			<div class="muted">{t(unavailable)}</div>
+		</div>
 	{:else if !top.length}
 		<div class="p-4 text-[13px] muted">{t('No running containers.')}</div>
 	{:else}

@@ -1,7 +1,7 @@
-//! Optional /etc/cockpit/agent.toml (flat `key = value` lines; a tiny reader, no TOML dependency needed).
+//! Optional /etc/neximus/agent.toml (flat `key = value` lines; a tiny reader, no TOML dependency needed).
 use std::collections::HashMap;
 
-pub const FILE: &str = "/etc/cockpit/agent.toml";
+pub const FILE: &str = "/etc/neximus/agent.toml";
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
