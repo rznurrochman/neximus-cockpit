@@ -9,8 +9,9 @@
 //! `modsec_status` reports `needs_rebuild` until the install is run again.
 //!
 //! Per platform (docs/PLATFORMS.md): RHEL builds the same way against nginx.org's nginx with EPEL's libmodsecurity,
-//! holds nginx with `dnf versionlock` and guards with a post-transaction-actions hook; EL10 has no libmodsecurity
-//! (refused). Arch uses the distribution's nginx-mod-modsecurity (pacman upgrades it with nginx; no build, no hold).
+//! holds nginx with `dnf versionlock` and guards with a post-transaction-actions hook. EL10 has no libmodsecurity
+//! package (EPEL 10 only has Apache's mod_security 2): libmodsecurity itself is built here too, from a pinned release
+//! (sha256 checked) with a pinned yajl linked in statically, into /usr/local/lib64 (`libmodsecurity_build`). Arch uses the distribution's nginx-mod-modsecurity (pacman upgrades it with nginx; no build, no hold).
 //! RHEL and Arch have no CRS package for nginx: the panel unpacks a pinned CRS 3.3 release (`render::CRS_*`).
 //!
 //! Fail2ban: the same jails everywhere (journal backend where it can); RHEL bans through firewalld rich rules,
@@ -43,6 +44,21 @@ const CONNECTOR_URL: &str = "https://github.com/owasp-modsecurity/ModSecurity-ng
 /// sha256 of ModSecurity-nginx-v1.0.4.tar.gz (the release's own .sha256 file, checked 2026-12-04)
 const CONNECTOR_SHA256: &str = "6bdc7570911be884c1e43aaf85046137f9fde0cfa0dd4a55b853c81c45a13313";
 const HOOK_SCRIPT: &str = "/usr/local/sbin/neximus-modsec-check";
+/// EL10: libmodsecurity built from this release (the release's own .sha256 file, checked 2026-12-08)
+const LIB_VERSION: &str = "3.0.17";
+const LIB_URL: &str = "https://github.com/owasp-modsecurity/ModSecurity/releases/download/v3.0.17/modsecurity-v3.0.17.tar.gz";
+const LIB_SHA256: &str = "f283b33d5c21130fd3a15c84a93a1abe12bd1949edaf44288b12af571b671a50";
+/// yajl (JSON request bodies; EL10 has no yajl package at all): the last release, GitHub's tag archive, sha256 of
+/// the download of 2026-12-08. Compiled into a static PIC archive in the build folder, linked into libmodsecurity.
+const YAJL_VERSION: &str = "2.1.0";
+const YAJL_URL: &str = "https://github.com/lloyd/yajl/archive/refs/tags/2.1.0.tar.gz";
+const YAJL_SHA256: &str = "3fb73364a5a30efe615046d07e6db9d09fd2b41c763c5f7d3bfb121cd5c5ac5a";
+/// where the built libmodsecurity goes (`/usr/local/lib64` is labelled lib_t by the SELinux policy, so nginx may
+/// map it); the module finds it through its rpath (the connector adds it for MODSECURITY_LIB)
+const LIB_PREFIX: &str = "/usr/local";
+const LIB_DIR: &str = "/usr/local/lib64";
+const LIB_SO: &str = "/usr/local/lib64/libmodsecurity.so.3";
+const LIB_BUILT: &str = "/etc/neximus/modsec/libmodsecurity-built";
 const APT_HOOK: &str = "/etc/apt/apt.conf.d/99neximus-modsec";
 /// python3-dnf-plugin-post-transaction-actions: `<package>:<in|out|any>:<command>` lines
 const DNF_ACTION: &str = "/etc/dnf/plugins/post-transaction-actions.d/neximus-modsec.action";
@@ -165,13 +181,16 @@ pub fn modsec_source(p: &Platform) -> ModsecSource {
     }
 }
 
-/// Why ModSecurity cannot be installed on this platform (None: it can). EL10: EPEL 10 has no libmodsecurity
-/// (ModSecurity v3), only Apache's mod_security 2 (checked 2026-12-07); EPEL's nginx-mod-modsecurity of EL9 is built
-/// for AppStream's nginx (`nginx(abi) = 1.20.1`) and cannot load into nginx.org's nginx either.
-pub fn modsec_unavailable(p: &Platform) -> Option<&'static str> {
-    (p.family == Family::Rhel && p.major >= 10).then_some(
-        "ModSecurity for nginx is not available on EL10 yet: EPEL 10 has no libmodsecurity (ModSecurity v3) package. The light WAF works as usual.",
-    )
+/// libmodsecurity is built here as well (EL10): EPEL 10 has no libmodsecurity (ModSecurity v3), only Apache's
+/// mod_security 2 (checked 2026-12-07); EPEL's nginx-mod-modsecurity of EL9 is built for AppStream's nginx
+/// (`nginx(abi) = 1.20.1`) and cannot load into nginx.org's nginx either.
+pub fn lib_from_source(p: &Platform) -> bool {
+    p.family == Family::Rhel && p.major >= 10
+}
+
+/// The built libmodsecurity's version when it is there (EL10).
+pub fn lib_built_version() -> Option<String> {
+    Path::new(LIB_SO).exists().then(|| read_trim(LIB_BUILT)).flatten()
 }
 
 /// Where the module is (Debian: `MODULE`; RHEL: nginx.org's /usr/lib64/nginx/modules; Arch: the package's file).
@@ -343,9 +362,8 @@ pub async fn modsec_status() -> R<Value> {
         "source": match source { ModsecSource::Build => "build", ModsecSource::Packaged => "package" },
         "held": source == ModsecSource::Build && pkg::held().await.contains("nginx"),
     });
-    if let Some(why) = modsec_unavailable(p) {
-        v["available"] = json!(false);
-        v["unavailable_reason"] = json!(why);
+    if lib_from_source(p) {
+        v["libmodsecurity"] = json!(lib_built_version().map(|v| format!("{v} (built)")));
     }
     Ok(v)
 }
@@ -457,9 +475,6 @@ async fn modsec_nginx_setup(modules: String) -> R<()> {
 /// `Component::Modsecurity` (called by services::install with the package lock held).
 pub async fn modsec_install(log: &Log) -> R<Value> {
     let p = sys::platform();
-    if let Some(why) = modsec_unavailable(p) {
-        return Err(why.into());
-    }
     let v = web::nginx_version().await.ok_or("Install nginx first.")?;
     if modsec_source(p) == ModsecSource::Packaged {
         return modsec_install_packaged(p, log).await;
@@ -498,12 +513,23 @@ pub async fn modsec_install(log: &Log) -> R<Value> {
     if let CrsLayout::Owned { dir } = p.crs() {
         crs_install(&dir, build, log).await?;
     }
+    if lib_from_source(p) {
+        if lib_built_version().as_deref() == Some(LIB_VERSION) {
+            log.line(format!("libmodsecurity {LIB_VERSION} is already built ({LIB_SO})"));
+        } else {
+            libmodsecurity_build(build, log).await?;
+        }
+    }
     cmd("tar").args(["-xzf"]).arg(&nginx_tgz).arg("-C").arg(build).ok().await?;
     cmd("tar").args(["-xzf"]).arg(&conn_tgz).arg("-C").arg(build).ok().await?;
     let src = build.join(format!("nginx-{version}"));
     let conn = build.join(format!("ModSecurity-nginx-v{CONNECTOR_VERSION}"));
     log.line("configure --with-compat --add-dynamic-module");
-    cmd("./configure").arg("--with-compat").arg(format!("--add-dynamic-module={}", conn.display())).cwd(&src).timeout(900).stream_ok(log).await?;
+    let mut configure = cmd("./configure").arg("--with-compat").arg(format!("--add-dynamic-module={}", conn.display())).cwd(&src).timeout(900);
+    if lib_from_source(p) {
+        configure = configure.env("MODSECURITY_INC", &format!("{LIB_PREFIX}/include")).env("MODSECURITY_LIB", LIB_DIR);
+    }
+    configure.stream_ok(log).await?;
     log.line("make modules");
     cmd("make").arg("modules").cwd(&src).timeout(3600).stream_ok(log).await?;
     let so = std::fs::read(src.join("objs/ngx_http_modsecurity_module.so")).map_err(|e| format!("The module was not built: {e}"))?;
@@ -537,6 +563,104 @@ pub async fn modsec_install(log: &Log) -> R<Value> {
     let _ = std::fs::remove_dir_all(build);
     drop(_g);
     modsec_status().await
+}
+
+/// Downloads `url` to `dst` and checks its sha256 (nothing is unpacked from a download that does not match).
+async fn fetch_checked(url: &str, dst: &Path, sha256: &str, what: &str, log: &Log) -> R<()> {
+    log.line(format!("Downloading {what}"));
+    cmd("curl").args(["-fsSL", "--proto", "=https", "--retry", "3", "-o"]).arg(dst).arg(url).timeout(600).stream_ok(log).await?;
+    let sum = sha256_of(dst).await?;
+    if sum != sha256 {
+        return Err(format!("The {what} download does not match its checksum (got {sum}). Nothing was installed."));
+    }
+    Ok(())
+}
+
+/// yajl_buf.c grows its buffer by doubling without an overflow check (CVE-2022-24795; unreachable behind nginx's
+/// and ModSecurity's body limits, patched anyway the way the distributions do: stop instead of wrapping around).
+pub fn yajl_buf_patched(src: &str) -> Option<String> {
+    let old = "while (want >= (need - buf->used)) need <<= 1;";
+    (src.matches(old).count() == 1)
+        .then(|| src.replace(old, "while (want >= (need - buf->used)) { if (need > ((size_t)-1) / 2) abort(); need <<= 1; }"))
+}
+
+/// yajl's version header (CMake would write it from yajl_version.h.cmake).
+pub fn yajl_version_h(template: &str) -> String {
+    let mut it = YAJL_VERSION.split('.');
+    let (ma, mi, pa) = (it.next().unwrap_or("0"), it.next().unwrap_or("0"), it.next().unwrap_or("0"));
+    template.replace("${YAJL_MAJOR}", ma).replace("${YAJL_MINOR}", mi).replace("${YAJL_MICRO}", pa)
+}
+
+/// The pkg-config file ModSecurity's configure looks for in `--with-yajl=<prefix>`.
+pub fn yajl_pc(prefix: &Path) -> String {
+    format!(
+        "prefix={}\nlibdir=${{prefix}}/lib\nincludedir=${{prefix}}/include\n\nName: Yet Another JSON Library\nDescription: A Portable JSON parsing and serialization library in ANSI C\nVersion: {YAJL_VERSION}\nCflags: -I${{includedir}}\nLibs: -L${{libdir}} -lyajl\n",
+        prefix.display()
+    )
+}
+
+/// EL10: libmodsecurity from its pinned release into /usr/local (shared library only), with yajl compiled into a
+/// static PIC archive first (no CMake needed: nine C files). The libraries it links against come from the
+/// distribution (pcre2, libxml2, curl, Lua, libmaxminddb; `component_install_packages`).
+async fn libmodsecurity_build(build: &Path, log: &Log) -> R<()> {
+    let err = |e: std::io::Error| e.to_string();
+    // yajl
+    let ytgz = build.join("yajl.tar.gz");
+    fetch_checked(YAJL_URL, &ytgz, YAJL_SHA256, &format!("yajl {YAJL_VERSION}"), log).await?;
+    cmd("tar").args(["-xzf"]).arg(&ytgz).arg("-C").arg(build).ok().await?;
+    let ysrc = build.join(format!("yajl-{YAJL_VERSION}/src"));
+    let yprefix = build.join("yajl");
+    let yinc = yprefix.join("include/yajl");
+    let ylib = yprefix.join("lib");
+    std::fs::create_dir_all(&yinc).map_err(err)?;
+    std::fs::create_dir_all(ylib.join("pkgconfig")).map_err(err)?;
+    let buf_c = ysrc.join("yajl_buf.c");
+    let patched = yajl_buf_patched(&std::fs::read_to_string(&buf_c).map_err(err)?).ok_or("yajl_buf.c is not the expected source: not building it.")?;
+    std::fs::write(&buf_c, patched).map_err(err)?;
+    for e in std::fs::read_dir(ysrc.join("api")).map_err(err)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".h") {
+            std::fs::copy(e.path(), yinc.join(&name)).map_err(err)?;
+        }
+    }
+    let tmpl = std::fs::read_to_string(ysrc.join("api/yajl_version.h.cmake")).map_err(err)?;
+    std::fs::write(yinc.join("yajl_version.h"), yajl_version_h(&tmpl)).map_err(err)?;
+    log.line(format!("Compiling yajl {YAJL_VERSION} (static, position independent)"));
+    let mut objs = Vec::new();
+    for f in ["yajl.c", "yajl_alloc.c", "yajl_buf.c", "yajl_encode.c", "yajl_gen.c", "yajl_lex.c", "yajl_parser.c", "yajl_tree.c", "yajl_version.c"] {
+        let o = build.join(f.replace(".c", ".o"));
+        cmd("gcc").args(["-O2", "-fPIC", "-std=c99"]).arg(format!("-I{}", yprefix.join("include").display())).arg("-c").arg(ysrc.join(f)).arg("-o").arg(&o).timeout(300).stream_ok(log).await?;
+        objs.push(o);
+    }
+    cmd("ar").arg("rcs").arg(ylib.join("libyajl.a")).args(&objs).timeout(120).ok().await?;
+    std::fs::write(ylib.join("pkgconfig/yajl.pc"), yajl_pc(&yprefix)).map_err(err)?;
+
+    // libmodsecurity
+    let mtgz = build.join("modsecurity.tar.gz");
+    fetch_checked(LIB_URL, &mtgz, LIB_SHA256, &format!("ModSecurity {LIB_VERSION}"), log).await?;
+    cmd("tar").args(["-xzf"]).arg(&mtgz).arg("-C").arg(build).ok().await?;
+    let msrc = build.join(format!("modsecurity-v{LIB_VERSION}"));
+    log.line(format!("Building libmodsecurity {LIB_VERSION} (this takes a few minutes)"));
+    cmd("./configure")
+        .arg(format!("--prefix={LIB_PREFIX}"))
+        .arg(format!("--libdir={LIB_DIR}"))
+        .arg(format!("--with-yajl={}", yprefix.display()))
+        .args(["--disable-static", "--disable-examples", "--disable-doxygen-doc"])
+        .cwd(&msrc)
+        .timeout(900)
+        .stream_ok(log)
+        .await?;
+    let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).to_string();
+    cmd("make").arg(format!("-j{jobs}")).cwd(&msrc).timeout(5400).stream_ok(log).await?;
+    cmd("make").arg("install").cwd(&msrc).timeout(600).stream_ok(log).await?;
+    if !Path::new(LIB_SO).exists() {
+        return Err(format!("libmodsecurity was built but {LIB_SO} is missing."));
+    }
+    crate::selinux::relabel(Path::new(LIB_DIR)).await;
+    crate::selinux::relabel(Path::new(&format!("{LIB_PREFIX}/include/modsecurity"))).await;
+    fsx::write_str(LIB_BUILT, &format!("{LIB_VERSION}\n"), 0o644)?;
+    log.line(format!("libmodsecurity {LIB_VERSION} is installed in {LIB_DIR}"));
+    Ok(())
 }
 
 /// Arch: nginx-mod-modsecurity from the official repositories (pacman -Syu: it may upgrade nginx as well) + the CRS.
@@ -1061,6 +1185,21 @@ mod tests {
     }
 
     #[test]
+    fn yajl_sources() {
+        // the lines of yajl 2.1.0 these touch (src/yajl_buf.c, src/api/yajl_version.h.cmake)
+        let buf = "    need = buf->len;\n\n    while (want >= (need - buf->used)) need <<= 1;\n\n    if (need != buf->len) {\n";
+        let p = yajl_buf_patched(buf).unwrap();
+        assert!(p.contains("if (need > ((size_t)-1) / 2) abort(); need <<= 1; }") && !p.contains("used)) need <<= 1;"));
+        assert!(yajl_buf_patched("something else").is_none());
+        assert!(yajl_buf_patched(&format!("{buf}{buf}")).is_none());
+        let h = yajl_version_h("#define YAJL_MAJOR ${YAJL_MAJOR}\n#define YAJL_MINOR ${YAJL_MINOR}\n#define YAJL_MICRO ${YAJL_MICRO}\n");
+        assert_eq!(h, "#define YAJL_MAJOR 2\n#define YAJL_MINOR 1\n#define YAJL_MICRO 0\n");
+        let pc = yajl_pc(Path::new("/var/lib/neximus/modsec-build/yajl"));
+        assert!(pc.starts_with("prefix=/var/lib/neximus/modsec-build/yajl\nlibdir=${prefix}/lib\n"));
+        assert!(pc.contains("\nVersion: 2.1.0\n") && pc.ends_with("Libs: -L${libdir} -lyajl\n"));
+    }
+
+    #[test]
     fn modsec_per_family() {
         let deb = Platform::generic(Family::Debian);
         let arch = Platform::generic(Family::Arch);
@@ -1076,7 +1215,6 @@ mod tests {
         let (f, c) = upgrade_hook(&deb).unwrap();
         assert_eq!(f, "/etc/apt/apt.conf.d/99neximus-modsec");
         assert_eq!(c, "// Managed by Neximus Cockpit\nDPkg::Post-Invoke { \"[ -x /usr/local/sbin/neximus-modsec-check ] && /usr/local/sbin/neximus-modsec-check || true\"; };\n");
-        assert!(modsec_unavailable(&deb).is_none());
         assert_eq!(modules_conf(MODULE, false), format!("{}\nload_module {MODULE};\n", render::MARK));
 
         // RHEL 8/9: build against nginx.org's nginx (lib64 modules), dnf versionlock, post-transaction action
@@ -1084,7 +1222,6 @@ mod tests {
             let r = rhel(m);
             assert_eq!(module_path(&r), "/usr/lib64/nginx/modules/ngx_http_modsecurity_module.so");
             assert_eq!(modsec_source(&r), ModsecSource::Build);
-            assert!(modsec_unavailable(&r).is_none());
             let pk = modsec_packages(&r);
             for want in ["libmodsecurity", "libmodsecurity-devel", "gcc", "make", "pcre2-devel", "zlib-devel", "python3-dnf-plugin-versionlock", "python3-dnf-plugin-post-transaction-actions", "curl", "tar"] {
                 assert!(pk.iter().any(|x| x == want), "{want} missing on EL{m}");
@@ -1095,8 +1232,18 @@ mod tests {
             assert_eq!(f, "/etc/dnf/plugins/post-transaction-actions.d/neximus-modsec.action");
             assert!(c.ends_with("\nnginx:in:/usr/local/sbin/neximus-modsec-check\n"));
         }
-        // EL10: EPEL 10 has no libmodsecurity
-        assert!(modsec_unavailable(&rhel(10)).unwrap().contains("EL10"));
+        // EL10: libmodsecurity built here (EPEL 10 has none), nginx held and guarded like EL8/9
+        let r10 = rhel(10);
+        assert!(lib_from_source(&r10) && !lib_from_source(&rhel(9)) && !lib_from_source(&deb) && !lib_from_source(&arch));
+        assert_eq!(modsec_source(&r10), ModsecSource::Build);
+        let pk = modsec_packages(&r10);
+        for want in ["gcc-c++", "pcre2-devel", "libxml2-devel", "libcurl-devel", "lua-devel", "libmaxminddb-devel", "zlib-ng-compat-devel", "python3-dnf-plugin-versionlock"] {
+            assert!(pk.iter().any(|x| x == want), "{want} missing on EL10");
+        }
+        assert!(!pk.iter().any(|x| x.starts_with("libmodsecurity") || x == "zlib-devel"));
+        assert!(LIB_URL.contains(&format!("/v{LIB_VERSION}/modsecurity-v{LIB_VERSION}.tar.gz")) && LIB_SHA256.len() == 64);
+        assert!(YAJL_URL.ends_with(&format!("/{YAJL_VERSION}.tar.gz")) && YAJL_SHA256.len() == 64);
+        assert_eq!(LIB_SO, format!("{LIB_DIR}/libmodsecurity.so.3"));
 
         // Arch: the distribution's module, no hold, no hook
         assert_eq!(module_path(&arch), "/usr/lib/nginx/modules/ngx_http_modsecurity_module.so");

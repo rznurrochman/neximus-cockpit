@@ -475,7 +475,11 @@ pub async fn package_status() -> R<Value> {
             pkgs = vec!["docker.io".into()];
         }
         let main = &pkgs[0];
-        let version = inst.get(main).cloned();
+        let mut version = inst.get(main).cloned();
+        // EL10: no package, the library built by the ModSecurity install
+        if c == Component::Modsecurity && crate::security::lib_from_source(sys::platform()) {
+            version = crate::security::lib_built_version();
+        }
         let candidate = pol.get(main).and_then(|p| p.1.clone());
         let installed_pkgs: Vec<&String> = pkgs.iter().filter(|p| inst.contains_key(*p)).collect();
         // only an installed component can be upgraded (a leftover -common package does not count)
@@ -569,6 +573,9 @@ pub async fn package_remove(c: &Component, log: &Log) -> R<Value> {
         if running > 0 {
             return Err(format!("{running} container(s) are running: stop them first."));
         }
+    }
+    if *c == Component::Modsecurity && crate::security::lib_from_source(sys::platform()) {
+        return Err("ModSecurity is built from source on this system (EL10 has no package for it): switch it off per site under Security → WAF instead.".into());
     }
     let mut pkgs = c.packages();
     if *c == Component::Docker && sys::platform().family == Family::Debian {

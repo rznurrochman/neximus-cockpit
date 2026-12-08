@@ -619,6 +619,21 @@ impl Platform {
             (Family::Rhel, Component::Postgresql) => s(&["postgresql-server", "postgresql-contrib"]),
             (Family::Rhel, Component::PureFtpd) => s(&["pure-ftpd", "pure-ftpd-selinux"]),
             (Family::Rhel, Component::Fail2ban) => s(&["fail2ban", "fail2ban-firewalld", "python3-systemd"]),
+            // EL10: libmodsecurity is built from source as well (no package): its build dependencies (CRB for Lua and
+            // libmaxminddb; zlib is zlib-ng-compat there)
+            (Family::Rhel, Component::Modsecurity) if self.major >= 10 => s(&[
+                "gcc",
+                "gcc-c++",
+                "make",
+                "pkgconf-pkg-config",
+                "pcre2-devel",
+                "libxml2-devel",
+                "libcurl-devel",
+                "libmaxminddb-devel",
+                "lua-devel",
+                "zlib-ng-compat-devel",
+                "openssl-devel",
+            ]),
             (Family::Rhel, Component::Modsecurity) => s(&["libmodsecurity", "libmodsecurity-devel", "gcc", "make", "pcre2-devel", "zlib-devel", "openssl-devel"]),
             (Family::Arch, Component::Mariadb) => s(&["mariadb"]),
             (Family::Arch, Component::Fail2ban) => s(&["fail2ban", "python-systemd"]),

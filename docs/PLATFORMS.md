@@ -10,7 +10,7 @@ paths, users, the firewall, PHP layout, update mechanism) comes from one table i
 |---|---|---|---|
 | Ubuntu | 22.04, 24.04 | debian | the reference platform (production) |
 | Debian | 12 | debian | |
-| Rocky Linux | 8, 9, 10 | rhel | EL8: the installer switches to cgroup v2 (one reboot); EL10: no ModSecurity |
+| Rocky Linux | 8, 9, 10 | rhel | EL8: the installer switches to cgroup v2 (one reboot); EL10: ModSecurity is built from source |
 | AlmaLinux | 8, 9, 10 | rhel | as Rocky |
 | Red Hat Enterprise Linux | 8, 9, 10 | rhel | needs a registered subscription (CRB) |
 | CentOS Stream | 9, 10 | rhel | security updates: check + notify only (no errata) |
@@ -72,8 +72,15 @@ certificate are mounted read-only, `/var/www/users` read-write. Passive ports 39
 copy under `/usr/local/share/neximus/crs/<version>`, with a `current` symlink switched atomically after a verified
 download (old versions are pruned). RHEL builds the nginx connector against `libmodsecurity` from EPEL; Arch uses the
 packaged `nginx-mod-modsecurity` (its install runs `pacman -Syu`: Arch does not support partial upgrades).
-**ModSecurity is not available on EL10** (Rocky/Alma 10, CentOS Stream 10): EPEL 10 has no `libmodsecurity`
-(ModSecurity v3), only Apache's mod_security 2; the panel says so instead of offering the install.
+**EL10 builds libmodsecurity itself** (Rocky/Alma 10, CentOS Stream 10): EPEL 10 has no `libmodsecurity`
+(ModSecurity v3), only Apache's mod_security 2, and EL10 has no `yajl` at all. The install downloads two pinned
+releases and checks their sha256 (`agent/src/security.rs`: ModSecurity 3.0.17, yajl 2.1.0), compiles yajl into a
+static archive in the build folder (with the CVE-2022-24795 overflow check the distributions add), then builds
+libmodsecurity into `/usr/local/lib64` with PCRE2, libxml2, curl, Lua and libmaxminddb from the distribution (CRB).
+The nginx module finds it through its rpath; `/usr/local/lib64` is `lib_t` for SELinux. The library is built once
+(`/etc/neximus/modsec/libmodsecurity-built`); after an nginx upgrade the install only rebuilds the module. JSON request
+bodies are inspected as on the other platforms. Removing it from System → Packages is refused (switch it off per
+site); a newer ModSecurity comes with a panel release that changes the pinned version.
 
 **Fail2ban** — RHEL: `fail2ban-firewalld`, banaction `firewallcmd-rich-rules` (one rich rule per ban); Arch: banaction
 `nftables-multiport` / `nftables-allports` (needs `nft`); Debian unchanged.

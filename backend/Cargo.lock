@@ -618,7 +618,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cockpit-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "age",
  "anyhow",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "cockpit-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "cockpit-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "regex",
  "serde",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "cockpit-webmail"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "ammonia",

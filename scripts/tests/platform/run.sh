@@ -6,7 +6,8 @@
 # Targets: ubuntu-22.04 ubuntu-24.04 debian-12 rocky-8 rocky-9 alma-10 centos-stream9 centos-stream10 arch
 #          (image spellings work too: ubuntu:22.04, rockylinux:9, almalinux:10, centos:stream10, archlinux)
 # Scenarios (scenarios/<name>.sh; default: all, in this order):
-#          platform install login site-php db ftp firewall updates backup mail
+#          platform install login site-php db ftp firewall updates backup mail (waf: only when named; it builds
+#          ModSecurity, 5-15 minutes)
 #
 # Options:
 #   --tarball FILE     release tarball (default: dist/neximus-<version>-x86_64.tar.gz of backend/Cargo.toml)

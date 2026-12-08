@@ -136,10 +136,18 @@ login() {
 
 # poll /api/jobs/<id> until it is not running; prints the final job JSON
 wait_job() { # ID [TIMEOUT]
-    local id=$1 limit=${2:-1800} t0
+    local id=$1 limit=${2:-1800} t0 errs=0
     t0=$(date +%s)
     while :; do
-        api GET "/api/jobs/$id" || { echo "job $id: HTTP $API_CODE ${API_BODY:0:200}" >&2; return 1; }
+        # an nginx reload (the panel reloads it on its own, e.g. after the country data update) can drop one
+        # request: only consecutive failures count
+        if ! api GET "/api/jobs/$id"; then
+            errs=$((errs + 1))
+            [ "$errs" -lt 10 ] || { echo "job $id: HTTP $API_CODE ${API_BODY:0:200} (10 times in a row)" >&2; return 1; }
+            sleep 3
+            continue
+        fi
+        errs=0
         [ "$(jq -r '.status' <<<"$API_BODY")" != running ] && { printf '%s\n' "$API_BODY"; return 0; }
         [ $(( $(date +%s) - t0 )) -lt "$limit" ] || { echo "job $id: still running after ${limit}s" >&2; return 1; }
         sleep 3

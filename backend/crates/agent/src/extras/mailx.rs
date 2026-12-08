@@ -398,6 +398,18 @@ fn put_if_changed(path: &str, text: &str, mode: u32, gid: u32, changed: &mut Vec
     Ok(())
 }
 
+/// The table type follows the server's own mailbox maps. A proxymap opens its tables after dropping privileges, so
+/// `proxy:` only works when the database is readable by postfix (our installer: root:mail 0640). The aaPanel layout
+/// (vmail:www 0660) uses plain `sqlite:`, which smtpd opens as root before it drops privileges; `proxy:` there made
+/// every smtpd lookup fail and stalled SMTP.
+fn sender_login_maps_value(mailbox_maps: &str) -> String {
+    if mailbox_maps.contains("proxy:sqlite:") {
+        format!("proxy:sqlite:{SENDER_LOGIN_MAP}")
+    } else {
+        format!("sqlite:{SENDER_LOGIN_MAP}")
+    }
+}
+
 /// Postfix part of M2 on a panel-style mail server (the SQLite maps exist). Returns what changed and whether the
 /// envelope of local mail is enforced per login.
 async fn ensure_postfix(logins: Option<&[(String, Vec<String>)]>) -> R<(Vec<String>, bool)> {
@@ -409,7 +421,7 @@ async fn ensure_postfix(logins: Option<&[(String, Vec<String>)]>) -> R<(Vec<Stri
     let mut changed = Vec::new();
     let mut restart = false;
     put_if_changed(SENDER_LOGIN_MAP, &sender_login_map(&db), 0o640, sys::group_gid("postfix").unwrap_or(0), &mut changed)?;
-    let want = format!("proxy:sqlite:{SENDER_LOGIN_MAP}");
+    let want = sender_login_maps_value(&postconf_get(&["-h", "virtual_mailbox_maps"]).await);
     let mut sets = Vec::new();
     if postconf_get(&["-h", "smtpd_sender_login_maps"]).await != want {
         sets.push(format!("smtpd_sender_login_maps={want}"));
@@ -443,6 +455,16 @@ async fn ensure_postfix(logins: Option<&[(String, Vec<String>)]>) -> R<(Vec<Stri
         let key = format!("{svc}/inet/smtpd_sender_restrictions");
         if !postconf_get(&["-Ph", &key]).await.contains("reject_sender_login_mismatch") {
             let v = format!("{key}=reject_sender_login_mismatch");
+            cmd("postconf").arg("-P").arg(&v).ok().await?;
+            changed.push(v);
+        }
+        // port 465 is implicit TLS (RFC 8314); aaPanel's master.cf leaves smtpd_tls_wrappermode commented out, so
+        // clients set to "SSL/465" could not connect at all. Only with a certificate to offer.
+        if svc == "smtps"
+            && postconf_get(&["-Ph", "smtps/inet/smtpd_tls_wrappermode"]).await != "yes"
+            && !postconf_get(&["-h", "smtpd_tls_cert_file"]).await.is_empty()
+        {
+            let v = "smtps/inet/smtpd_tls_wrappermode=yes".to_string();
             cmd("postconf").arg("-P").arg(&v).ok().await?;
             changed.push(v);
         }
@@ -808,6 +830,21 @@ mod tests {
 
     const PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkq\nhkiG9w0BAQEF\n-----END PUBLIC KEY-----\n";
     const RSPAMADM: &str = "default._domainkey IN TXT ( \"v=DKIM1; k=rsa; \"\n\t\"p=MIIBIjANBgkq\"\n\t\"hkiG9w0BAQEF\" ) ;\n";
+
+    #[test]
+    fn sender_map_follows_mailbox_maps() {
+        // our installer
+        assert_eq!(
+            sender_login_maps_value("proxy:sqlite:/etc/postfix/sqlite_virtual_mailbox_maps.cf, proxy:sqlite:/etc/postfix/x.cf"),
+            format!("proxy:sqlite:{SENDER_LOGIN_MAP}")
+        );
+        // aaPanel layout: the database is vmail:www 0660, proxymap could not open it
+        assert_eq!(
+            sender_login_maps_value("sqlite:/etc/postfix/sqlite_virtual_mailbox_maps.cf, sqlite:/etc/postfix/x.cf"),
+            format!("sqlite:{SENDER_LOGIN_MAP}")
+        );
+        assert_eq!(sender_login_maps_value(""), format!("sqlite:{SENDER_LOGIN_MAP}"));
+    }
 
     #[test]
     fn records() {
