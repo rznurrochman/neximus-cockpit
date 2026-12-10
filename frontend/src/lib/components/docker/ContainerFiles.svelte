@@ -56,8 +56,20 @@
 	} = $props();
 
 	const MAX_EDIT = 2 * 1024 * 1024;
-	let path = $state('/');
-	let pathInput = $state('/');
+	// the last folder of this container (in this browser): coming back to the tab opens it again
+	const lastKey = () => `neximus.cfiles.last.${id}`;
+	function savedPath(): string {
+		try {
+			const v = localStorage.getItem(lastKey());
+			return v && v.startsWith('/') && v.length < 4096 ? v : '/';
+		} catch {
+			return '/';
+		}
+	}
+	const startPath = savedPath();
+	let path = $state(startPath);
+	let pathInput = $state(startPath);
+	let restored = startPath !== '/';
 	let dir = $state<CDir | null>(null);
 	let rows = $state<CFile[] | null>(null);
 	let error = $state<string | null>(null);
@@ -110,8 +122,20 @@
 			rows = d.entries ?? [];
 			if (d.path && d.path !== path) path = d.path;
 			pathInput = path;
+			restored = false;
+			try {
+				localStorage.setItem(lastKey(), path);
+			} catch {
+				/* private mode */
+			}
 		} catch (e) {
 			if (my !== seq) return;
+			// the remembered folder is gone (container recreated): start at /
+			if (restored && path !== '/') {
+				restored = false;
+				path = '/';
+				return;
+			}
 			error = e instanceof Error ? e.message : String(e);
 			rows = [];
 		}

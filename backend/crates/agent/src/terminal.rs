@@ -11,7 +11,16 @@ fn usable_shell(p: &Path) -> bool {
     !s.is_empty() && !s.ends_with("nologin") && !s.ends_with("/false") && sys::which(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().as_str()).is_some()
 }
 
-pub fn open(user: &str, cols: u16, rows: u16, allow_root: bool) -> R<(Value, OwnedFd)> {
+/// Where the shell starts: `cwd` (relative, already checked by `Op::check`) under the user's home, under / for root.
+pub fn start_dir(home: &Path, uid: u32, cwd: Option<&str>) -> Option<std::path::PathBuf> {
+    let rel = cockpit_proto::validate::clean_rel(cwd?);
+    if rel.is_empty() || rel.split('/').any(|p| p == "..") {
+        return None;
+    }
+    Some(if uid == 0 { Path::new("/").join(rel) } else { home.join(rel) })
+}
+
+pub fn open(user: &str, cols: u16, rows: u16, allow_root: bool, cwd: Option<&str>) -> R<(Value, OwnedFd)> {
     let u = if user == "root" {
         if !allow_root {
             return Err("The root terminal is switched off on this server (allow_root_terminal = false).".into());
@@ -30,6 +39,10 @@ pub fn open(user: &str, cols: u16, rows: u16, allow_root: bool) -> R<(Value, Own
     let argv0 = c(&format!("-{base}"))?;
     let home_c = c(&u.home.to_string_lossy())?;
     let root_c = c("/")?;
+    let start_c = match start_dir(&u.home, u.uid, cwd) {
+        Some(d) => Some(c(&d.to_string_lossy())?),
+        None => None,
+    };
     let env: Vec<CString> = [
         "TERM=xterm-256color".to_string(),
         "COLORTERM=truecolor".to_string(),
@@ -90,6 +103,10 @@ pub fn open(user: &str, cols: u16, rows: u16, allow_root: bool) -> R<(Value, Own
             if libc::chdir(home_c.as_ptr()) != 0 {
                 libc::chdir(root_c.as_ptr());
             }
+            // the folder the file manager showed, entered as the user (after setuid): no access = stay home
+            if let Some(s) = &start_c {
+                libc::chdir(s.as_ptr());
+            }
             libc::execve(shell_c.as_ptr(), argv.as_ptr(), envp.as_ptr());
             libc::_exit(127);
         }
@@ -105,4 +122,23 @@ pub fn open(user: &str, cols: u16, rows: u16, allow_root: bool) -> R<(Value, Own
         }
     });
     Ok((json!({ "pid": pid, "user": u.name, "shell": shell }), unsafe { OwnedFd::from_raw_fd(master) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn start_folder() {
+        let home = Path::new("/var/www/users/andi");
+        assert_eq!(start_dir(home, 1001, Some("sites/shop/public_html")), Some(PathBuf::from("/var/www/users/andi/sites/shop/public_html")));
+        assert_eq!(start_dir(home, 1001, Some("/sites//shop/./")), Some(PathBuf::from("/var/www/users/andi/sites/shop")));
+        // root: from / (the file manager's server view)
+        assert_eq!(start_dir(Path::new("/root"), 0, Some("etc/nginx")), Some(PathBuf::from("/etc/nginx")));
+        assert_eq!(start_dir(home, 1001, None), None);
+        assert_eq!(start_dir(home, 1001, Some("")), None);
+        assert_eq!(start_dir(home, 1001, Some("/")), None);
+        assert_eq!(start_dir(home, 1001, Some("sites/../../root")), None);
+    }
 }

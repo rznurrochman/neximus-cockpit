@@ -370,13 +370,32 @@ async fn container(State(state): State<AppState>, user: CurrentUser, Path(name):
     }
     let range = range_secs(q.range.as_deref())?;
     let b = bucket_for(range);
-    let sql = format!(
-        "SELECT (t / ?1) * ?1 AS bt, AVG(cpu), AVG(mem), MAX(mem_limit), AVG(disk_read), AVG(disk_write), AVG(net_rx), AVG(net_tx)
-         FROM ({CONTAINER_UNION}) WHERE name = ?2 AND t >= ?3 GROUP BY bt ORDER BY bt"
-    );
-    // the SQL text is built from constants only
-    let rows: Vec<HistRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(b).bind(&name).bind(now_minute() - range).fetch_all(&state.db).await?;
+    let rows = container_history(&state.db, &container_sql(), b, &name, now_minute() - range).await?;
     Ok(Json(history_json(b, rows)))
+}
+
+/// mem_limit is an INTEGER column: MAX keeps that type, so it is cast to the REAL of `HistRow` (without the cast
+/// sqlx refused the row and every container with a memory limit answered 500).
+fn container_sql() -> String {
+    format!(
+        "SELECT (t / ?1) * ?1 AS bt, AVG(cpu), AVG(mem), CAST(MAX(mem_limit) AS REAL), AVG(disk_read), AVG(disk_write), AVG(net_rx), AVG(net_tx)
+         FROM ({CONTAINER_UNION}) WHERE name = ?2 AND t >= ?3 GROUP BY bt ORDER BY bt"
+    )
+}
+
+fn stack_sql() -> String {
+    format!(
+        "SELECT (t / ?1) * ?1 AS bt, AVG(cpu), AVG(mem), CAST(MAX(mem_limit) AS REAL), AVG(disk_read), AVG(disk_write), AVG(net_rx), AVG(net_tx) FROM (
+           SELECT t, SUM(cpu) AS cpu, SUM(mem) AS mem, SUM(mem_limit) AS mem_limit, SUM(disk_read) AS disk_read, SUM(disk_write) AS disk_write,
+                  SUM(net_rx) AS net_rx, SUM(net_tx) AS net_tx
+           FROM ({CONTAINER_UNION}) WHERE stack = ?2 AND t >= ?3 GROUP BY t
+         ) GROUP BY bt ORDER BY bt"
+    )
+}
+
+async fn container_history(db: &sqlx::SqlitePool, sql: &str, b: i64, key: &str, since: i64) -> AppResult<Vec<HistRow>> {
+    // the SQL text is built from constants only
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql.to_string())).bind(b).bind(key).bind(since).fetch_all(db).await?)
 }
 
 async fn stack(State(state): State<AppState>, user: CurrentUser, Path(name): Path<String>, Query(q): Query<RangeQ>) -> AppResult<Json<Value>> {
@@ -388,15 +407,7 @@ async fn stack(State(state): State<AppState>, user: CurrentUser, Path(name): Pat
     }
     let range = range_secs(q.range.as_deref())?;
     let b = bucket_for(range);
-    let sql = format!(
-        "SELECT (t / ?1) * ?1 AS bt, AVG(cpu), AVG(mem), MAX(mem_limit), AVG(disk_read), AVG(disk_write), AVG(net_rx), AVG(net_tx) FROM (
-           SELECT t, SUM(cpu) AS cpu, SUM(mem) AS mem, SUM(mem_limit) AS mem_limit, SUM(disk_read) AS disk_read, SUM(disk_write) AS disk_write,
-                  SUM(net_rx) AS net_rx, SUM(net_tx) AS net_tx
-           FROM ({CONTAINER_UNION}) WHERE stack = ?2 AND t >= ?3 GROUP BY t
-         ) GROUP BY bt ORDER BY bt"
-    );
-    // the SQL text is built from constants only
-    let rows: Vec<HistRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(b).bind(&name).bind(now_minute() - range).fetch_all(&state.db).await?;
+    let rows = container_history(&state.db, &stack_sql(), b, &name, now_minute() - range).await?;
     Ok(Json(history_json(b, rows)))
 }
 
@@ -507,6 +518,31 @@ mod tests {
         assert_eq!(bucket_for(30 * 86400) % 60, 0);
         assert!(range_secs(Some("2h")).is_err());
         assert_eq!(range_secs(None).unwrap(), 86400);
+    }
+
+    /// The history queries against the real schema, with a memory limit (an INTEGER) in the rows.
+    #[tokio::test]
+    async fn container_history_types() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for (t, mem) in [(600_i64, 100_i64), (660, 300)] {
+            sqlx::query("INSERT INTO metrics_container (name, t, cpu, mem, mem_limit, disk_read, disk_write, net_rx, net_tx, stack) VALUES ('app-1', ?, 1.5, ?, 536870912, 10, 20, 30, 40, 'shop')")
+                .bind(t)
+                .bind(mem)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let rows = container_history(&pool, &container_sql(), 3600, "app-1", 0).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0, rows[0].2, rows[0].3), (0, 200.0, Some(536870912.0)));
+        let v = history_json(3600, rows);
+        assert_eq!(v["points"][0]["mem_limit"], 536870912);
+        let rows = container_history(&pool, &stack_sql(), 3600, "shop", 0).await.unwrap();
+        assert_eq!(rows[0].3, Some(536870912.0));
+        // no limit: NULL stays None
+        sqlx::query("INSERT INTO metrics_container (name, t, cpu, mem, stack) VALUES ('free', 600, 1.0, 5, NULL)").execute(&pool).await.unwrap();
+        assert_eq!(container_history(&pool, &container_sql(), 3600, "free", 0).await.unwrap()[0].3, None);
     }
 
     #[test]

@@ -69,6 +69,8 @@
 	let f = $state(blank());
 	const domains = $derived(domainList(f.domains));
 	const target = $derived(targets.find((x) => x.container === f.container_name));
+	// one option per container port: Docker lists a port published on IPv4 and IPv6 twice (older servers send both)
+	const targetPorts = $derived((target?.ports ?? []).filter((p, i, a) => a.findIndex((q) => q.private === p.private) === i));
 
 	let mons = $state<Map<string, UptimeMonitor>>(new Map());
 	async function load() {
@@ -355,7 +357,7 @@
 						{#each targets as tg (tg.container)}<option value={tg.container}>{tg.container}{tg.owner ? ` (${tg.owner})` : ''}</option>{/each}
 					</select>
 					<select class="select mono" bind:value={f.container_port}>
-						{#each target?.ports ?? [] as p (p.private)}<option value={p.private}>{p.private}{p.public ? ` → ${p.public}` : ''}</option>{/each}
+						{#each targetPorts as p (p.private)}<option value={p.private}>{p.private}{p.public ? ` → ${p.public}` : ''}</option>{/each}
 						{#if !target?.ports.length}<option value={f.container_port}>{f.container_port}</option>{/if}
 					</select>
 				</div>

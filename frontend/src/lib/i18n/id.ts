@@ -1983,6 +1983,7 @@ export const id: Record<string, string> = {
 	"Open command palette": "Buka command palette",
 	"Open full backup": "Buka backup lengkap",
 	"Open terminal": "Buka terminal",
+	"Open terminal here": "Buka terminal di sini",
 	"Proxy → container": "Proxy → container",
 	"Quick actions": "Aksi cepat",
 	"Recreate SSL": "Buat ulang SSL",

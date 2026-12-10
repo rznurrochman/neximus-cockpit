@@ -457,6 +457,22 @@ async fn disable(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
 }
 
 /// Containers the caller may aim a proxy at, with their ports.
+/// One entry per container port, sorted. Docker lists a port published as `-p 8080:80` twice (0.0.0.0 and [::]):
+/// the IPv4 binding is kept (the form keys its port list on the container port).
+fn target_ports(ports: impl Iterator<Item = (u16, Option<u16>, Option<String>)>) -> Vec<Value> {
+    let mut by_port: std::collections::BTreeMap<u16, (Option<u16>, Option<String>)> = Default::default();
+    for (private, public, ip) in ports {
+        let v4 = |ip: &Option<String>| ip.as_deref().is_some_and(|i| !i.contains(':'));
+        match by_port.get(&private) {
+            Some((had_pub, had_ip)) if had_pub.is_some() && (v4(had_ip) || public.is_none() || !v4(&ip)) => {}
+            _ => {
+                by_port.insert(private, (public, ip));
+            }
+        }
+    }
+    by_port.into_iter().map(|(private, (public, ip))| json!({"private": private, "public": public, "ip": ip})).collect()
+}
+
 async fn targets(State(state): State<AppState>, user: CurrentUser) -> AppResult<Json<Value>> {
     user.require(Feature::ProxySsl)?;
     let Some(docker) = &state.docker else { return Ok(Json(json!([]))) };
@@ -468,16 +484,33 @@ async fn targets(State(state): State<AppState>, user: CurrentUser) -> AppResult<
         if !user.is_admin() && !mine.contains(&name) {
             continue;
         }
-        let ports: Vec<Value> = c
-            .ports
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.typ.as_ref().map(|t| t.to_string()) != Some("udp".into()))
-            .map(|p| json!({"private": p.private_port, "public": p.public_port, "ip": p.ip}))
-            .collect();
+        let ports = target_ports(c.ports.unwrap_or_default().into_iter().filter(|p| p.typ.as_ref().map(|t| t.to_string()) != Some("udp".into())).map(|p| (p.private_port, p.public_port, p.ip)));
         let ip = c.network_settings.and_then(|n| n.networks).and_then(|n| n.into_values().find_map(|e| e.ip_address.filter(|i| !i.is_empty())));
         let owner = c.labels.and_then(|l| l.get("cockpit.owner").cloned());
         out.push(json!({"container": name, "owner": owner, "ports": ports, "ip": ip, "image": c.image}));
     }
     Ok(Json(Value::Array(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_stack_ports_listed_once() {
+        let p = |private: u16, public: Option<u16>, ip: Option<&str>| (private, public, ip.map(String::from));
+        // docker ps: 0.0.0.0:5008->3000/tcp, [::]:5008->3000/tcp, plus an unpublished 9000 and a [::]-first order
+        let out = target_ports(
+            [p(3000, Some(5008), Some("::")), p(3000, Some(5008), Some("0.0.0.0")), p(9000, None, None), p(80, None, None), p(80, Some(8080), Some("127.0.0.1"))]
+                .into_iter(),
+        );
+        assert_eq!(
+            out,
+            vec![
+                json!({"private": 80, "public": 8080, "ip": "127.0.0.1"}),
+                json!({"private": 3000, "public": 5008, "ip": "0.0.0.0"}),
+                json!({"private": 9000, "public": null, "ip": null}),
+            ]
+        );
+    }
 }

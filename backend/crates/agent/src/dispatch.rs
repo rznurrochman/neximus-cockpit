@@ -112,9 +112,9 @@ pub async fn handle(op: Op, log: Log) -> R<Answer> {
         Op::FsExtract { owner, archive, dest } => files::extract(&owner, &archive, &dest, &log).await?,
         Op::FsCompress { owner, paths, dest, format } => files::compress(&owner, paths, &dest, format, &log).await?,
 
-        Op::TerminalOpen { user, cols, rows } => {
+        Op::TerminalOpen { user, cols, rows, cwd } => {
             let allow = config::load().allow_root_terminal;
-            let (v, fd) = tokio::task::spawn_blocking(move || terminal::open(&user, cols, rows, allow)).await.map_err(|e| e.to_string())??;
+            let (v, fd) = tokio::task::spawn_blocking(move || terminal::open(&user, cols, rows, allow, cwd.as_deref())).await.map_err(|e| e.to_string())??;
             return Ok(Answer::Fd(v, fd));
         }
 

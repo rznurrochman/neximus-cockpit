@@ -297,8 +297,16 @@ pub enum Op {
     FsExtract { owner: String, archive: String, dest: String },
     FsCompress { owner: String, paths: Vec<String>, dest: String, format: ArchiveFormat },
 
-    // ---- terminal: answers with the PTY master (SCM_RIGHTS) of a login shell as `user`
-    TerminalOpen { user: String, cols: u16, rows: u16 },
+    // ---- terminal: answers with the PTY master (SCM_RIGHTS) of a login shell as `user`; `cwd` (relative to the
+    // user's home, to / for root) is where the shell starts: the shell changes into it as the user (the kernel
+    // checks the access), its home when that fails
+    TerminalOpen {
+        user: String,
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
 
     // ---- cron: /etc/cron.d/neximus-<linux user>, all the owner's jobs at once
     CronWrite { owner: String, jobs: Vec<CronEntry> },
@@ -897,8 +905,11 @@ impl Op {
                 v::rel_path(dest)?;
                 paths.iter().try_for_each(|p| v::rel_path(p))
             }
-            Op::TerminalOpen { user, cols, rows } => {
+            Op::TerminalOpen { user, cols, rows, cwd } => {
                 v::owner(user)?;
+                if let Some(c) = cwd {
+                    v::rel_path(c)?;
+                }
                 if !(10..=500).contains(cols) || !(4..=300).contains(rows) {
                     return Err("Bad terminal size.".into());
                 }
@@ -1442,6 +1453,20 @@ pub fn mail_address(v: &str) -> V {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_cwd() {
+        let op = |cwd: Option<&str>| Op::TerminalOpen { user: "andi".into(), cols: 80, rows: 24, cwd: cwd.map(String::from) };
+        assert!(op(None).check().is_ok());
+        assert!(op(Some("sites/shop/public_html")).check().is_ok());
+        assert!(op(Some("sites/../../etc")).check().is_err());
+        assert!(op(Some("a\nb")).check().is_err());
+        // older panels send no cwd: still the same op
+        let old: Op = serde_json::from_str(r#"{"op":"terminal_open","user":"andi","cols":80,"rows":24}"#).unwrap();
+        assert!(matches!(old, Op::TerminalOpen { cwd: None, .. }));
+        let json = serde_json::to_string(&op(None)).unwrap();
+        assert!(!json.contains("cwd"));
+    }
 
     #[test]
     fn container_extract_checks() {

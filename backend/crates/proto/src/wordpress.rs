@@ -675,7 +675,7 @@ $table_prefix = 'wp_x1_';
             assert!(c.contains("X-Robots-Tag"), "{engine:?}");
             assert!(c.contains("location = /robots.txt"));
             assert!(c.contains("wp-config\\.php"));
-            assert_eq!(c.matches("location = /xmlrpc.php").count(), 1);
+            assert!(c.split("server {").skip(1).all(|b| b.matches("location = /xmlrpc.php").count() == 1), "{engine:?}");
             // the sensitive-file rule comes before PHP / the proxy so it wins
             let deny = c.find("wp-config\\.php").unwrap();
             let after = if engine == Engine::Nginx { c.find("location ~ \\.php$").unwrap() } else { c.find("proxy_pass").unwrap() };
@@ -683,7 +683,7 @@ $table_prefix = 'wp_x1_';
         }
         // WordPress preset + hardening: still one xmlrpc rule
         let c = crate::render::site_config(&spec("wp", Preset::Wordpress, Engine::Nginx, all), &ctx);
-        assert_eq!(c.matches("location = /xmlrpc.php").count(), 1);
+        assert!(c.split("server {").skip(1).all(|b| b.matches("location = /xmlrpc.php").count() == 1));
         // off: nothing new
         let c = crate::render::site_config(&spec("plain", Preset::None, Engine::Nginx, SiteHardening::default()), &ctx);
         assert!(!c.contains("X-Robots-Tag") && !c.contains("robots.txt"));

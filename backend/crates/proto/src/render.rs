@@ -128,10 +128,10 @@ fn wrap(name: &str, domains: &[String], tls: &Tls, ctx: &Ctx, head: String, body
     plain.extend(logs(name));
     plain.push(acme.clone());
     if has_tls && tls.force_https {
-        plain.extend(["location / {".to_string(), "    return 301 https://$host$request_uri;".into(), "}".into()]);
-    } else {
-        plain.extend(body.clone());
+        // not when the visitor is already on https and only Cloudflare ("Flexible") talks plain http to us
+        plain.extend(["if ($cockpit_https_redirect) {".to_string(), "    return 301 https://$host$request_uri;".into(), "}".into()]);
     }
+    plain.extend(body.clone());
     blocks.push(server_block(&plain));
 
     if has_tls {
@@ -375,6 +375,24 @@ pub fn php_pool(site: &SiteSpec, ctx: &Ctx) -> String {
     lines.join("\n") + "\n"
 }
 
+/// Cloudflare with SSL mode "Flexible": the visitor is on https but Cloudflare reaches this server over plain http,
+/// so "force HTTPS" would redirect forever. `$cockpit_visitor_https` is 1 when the request is https at the visitor's
+/// end: Cloudflare says so in CF-Visitor, believed only from Cloudflare's own ranges ($realip_remote_addr is the
+/// address that connected, before real_ip_header replaces $remote_addr). `$cockpit_forwarded_proto` is the scheme
+/// the upstream app should see (X-Forwarded-Proto).
+fn visitor_scheme_maps() -> String {
+    let mut out = String::from("geo $realip_remote_addr $cockpit_via_cloudflare {\n    default 0;\n");
+    for r in CLOUDFLARE_RANGES {
+        out.push_str(&format!("    {r} 1;\n"));
+    }
+    out.push_str("}\n");
+    out.push_str("map \"$cockpit_via_cloudflare:$http_cf_visitor\" $cockpit_visitor_https {\n    default 0;\n    \"~^1:.*https\" 1;\n}\n");
+    // force HTTPS: everything but the ACME challenges (renewals keep answering on port 80) of visitors not on https
+    out.push_str("map \"$cockpit_visitor_https:$uri\" $cockpit_https_redirect {\n    default 1;\n    \"~^1:\" 0;\n    \"~^0:/\\.well-known/acme-challenge/\" 0;\n}\n");
+    out.push_str("map \"$scheme:$cockpit_visitor_https\" $cockpit_forwarded_proto {\n    default http;\n    \"~^https:\" https;\n    \"http:1\" https;\n}\n");
+    out
+}
+
 /// Shared files written by `NginxBootstrap`: (path, content).
 pub fn base_files(ctx: &Ctx) -> Vec<(String, String)> {
     let s = NGINX_SNIPPETS;
@@ -389,7 +407,8 @@ pub fn base_files(ctx: &Ctx) -> Vec<(String, String)> {
         (
             format!("{}/00-cockpit.conf", paths::NGINX_HTTP),
             format!(
-                "{MARK}\nmap $http_upgrade $cockpit_connection_upgrade {{\n    default upgrade;\n    '' close;\n}}\nserver_tokens off;\n"
+                "{MARK}\nmap $http_upgrade $cockpit_connection_upgrade {{\n    default upgrade;\n    '' close;\n}}\nserver_tokens off;\n{}",
+                visitor_scheme_maps()
             ),
         ),
         (
@@ -404,7 +423,7 @@ pub fn base_files(ctx: &Ctx) -> Vec<(String, String)> {
         ),
         (
             format!("{s}/proxy.conf"),
-            "proxy_http_version 1.1;\nproxy_set_header Host $host;\nproxy_set_header X-Real-IP $remote_addr;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\nproxy_set_header X-Forwarded-Proto $scheme;\nproxy_set_header X-Forwarded-Host $host;\nproxy_connect_timeout 60s;\nproxy_send_timeout 600s;\n".into(),
+            "proxy_http_version 1.1;\nproxy_set_header Host $host;\nproxy_set_header X-Real-IP $remote_addr;\nproxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\nproxy_set_header X-Forwarded-Proto $cockpit_forwarded_proto;\nproxy_set_header X-Forwarded-Host $host;\nproxy_connect_timeout 60s;\nproxy_send_timeout 600s;\n".into(),
         ),
         (
             format!("{s}/websocket.conf"),
@@ -956,8 +975,31 @@ mod tests {
         s.engine = Engine::Ols;
         let o = site_config(&s, &Ctx::default());
         assert!(o.contains("proxy_pass http://127.0.0.1:8088;"));
-        // one proxy_read_timeout per location
-        assert_eq!(o.matches("proxy_read_timeout").count(), 1);
+        // one proxy_read_timeout per location (in each server block: 80 serves Cloudflare "Flexible" too)
+        assert!(o.split("server {").skip(1).all(|b| b.matches("proxy_read_timeout").count() == 1), "{o}");
+    }
+
+    #[test]
+    fn force_https_behind_cloudflare_flexible() {
+        let base = base_files(&Ctx::default()).into_iter().find(|(p, _)| p.ends_with("/00-cockpit.conf")).unwrap().1;
+        // CF-Visitor believed only from Cloudflare's ranges, by the address that connected
+        assert!(base.contains("geo $realip_remote_addr $cockpit_via_cloudflare {"));
+        assert!(CLOUDFLARE_RANGES.iter().all(|r| base.contains(&format!("    {r} 1;"))));
+        assert!(base.contains("\"~^0:/\\.well-known/acme-challenge/\" 0;"), "renewals are never redirected");
+        crate::nginxconf::parse(&base).unwrap();
+        let snippets = base_files(&Ctx::default()).into_iter().find(|(p, _)| p.ends_with("/proxy.conf")).unwrap().1;
+        assert!(snippets.contains("X-Forwarded-Proto $cockpit_forwarded_proto;"));
+
+        let tls = Tls { cert: Some("shop".into()), letsencrypt: true, force_https: true, http2: true, hsts: false };
+        let c = wrap("shop", &["shop.example.com".into()], &tls, &Ctx::default(), String::new(), vec!["location / {".into(), "    proxy_pass http://127.0.0.1:5008;".into(), "}".into()]);
+        let plain = c.split("server {").nth(1).unwrap();
+        assert!(plain.contains("if ($cockpit_https_redirect) {\n        return 301 https://$host$request_uri;"), "{plain}");
+        // port 80 still serves the site to Cloudflare "Flexible"
+        assert!(plain.contains("proxy_pass http://127.0.0.1:5008;"));
+        crate::nginxconf::parse(&c).unwrap();
+        // without a certificate there is nothing to redirect to
+        let c = wrap("shop", &["shop.example.com".into()], &Tls { cert: None, ..tls }, &Ctx::default(), String::new(), vec![]);
+        assert!(!c.contains("return 301"));
     }
 
     #[test]

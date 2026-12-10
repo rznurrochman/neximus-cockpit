@@ -16,7 +16,7 @@
 	import ContextMenu, { type MenuItem } from '#lib/components/ContextMenu.svelte';
 	import {
 		Folder, File as FileIcon, FileCode, FileArchive, Link2, Upload, FolderPlus, FilePlus, Download, Trash2, Pencil, Lock,
-		Archive, PackageOpen, RefreshCw, House, ChevronRight, Copy, ArrowUp, FolderOpen, ClipboardCopy, FolderInput
+		Archive, PackageOpen, RefreshCw, House, ChevronRight, Copy, ArrowUp, FolderOpen, ClipboardCopy, FolderInput, SquareTerminal
 	} from '@lucide/svelte';
 
 	// site: a website shared with me (phase 9), file manager limited to that site's folder (scope website:<id>)
@@ -67,12 +67,44 @@
 		path = p.replace(/\/+$/, '');
 	}
 
+	// the last folder (per panel user, in this browser): /files without ?path= opens it again
+	const lastKey = () => `neximus.files.last.${session.user?.username ?? ''}`;
+	let restoring = false;
+	function remember() {
+		if (scope === 'site') return;
+		try {
+			localStorage.setItem(lastKey(), JSON.stringify({ scope, path }));
+		} catch {
+			/* private mode */
+		}
+	}
+	function restore(): boolean {
+		try {
+			const v = JSON.parse(localStorage.getItem(lastKey()) ?? 'null') as { scope?: string; path?: string } | null;
+			if (!v || typeof v.path !== 'string') return false;
+			if (v.scope === 'server' && !session.isAdmin) return false;
+			scope = v.scope === 'server' ? 'server' : 'home';
+			path = v.path.replace(/^\/+/, '').replace(/\/+$/, '');
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	async function load() {
 		entries = null;
 		try {
 			const r = await api.files.list(path, sc);
 			entries = r.entries.sort((a, b) => (a.kind === 'dir') === (b.kind === 'dir') ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1);
+			restoring = false;
 		} catch (e) {
+			// the remembered folder is gone (or no longer allowed): start at the top instead
+			if (restoring && path) {
+				restoring = false;
+				go('');
+				return;
+			}
+			restoring = false;
 			toasts.error(e);
 			entries = [];
 		}
@@ -85,13 +117,29 @@
 		if (scope === 'server') q.set('scope', 'server');
 		if (scope === 'site' && siteId) q.set('site', String(siteId));
 		goto(`/files${q.size ? '?' + q : ''}`, { replace: true, shallow: true });
+		remember();
 		load();
 	}
 
 	onMount(() => {
+		if (!page.url.search && restore()) {
+			restoring = true;
+			go(path);
+			return;
+		}
 		fromQuery();
+		remember();
 		load();
 	});
+
+	// a shell in this folder (Terminal page, ?cwd=): the user's own shell from ~, root's from / in the server view
+	const canTerminal = $derived(session.can('can_use_terminal') && !session.readOnly && scope !== 'site');
+	function openTerminal(rel: string) {
+		const q = new URLSearchParams();
+		if (rel) q.set('cwd', rel);
+		if (scope === 'server') q.set('scope', 'server');
+		goto(`/terminal${q.size ? '?' + q : ''}`);
+	}
 
 	const crumbs = $derived(path ? path.split('/').map((name, i, a) => ({ name, path: a.slice(0, i + 1).join('/') })) : []);
 	// what the server can extract (agent: files.rs archive_kind)
@@ -280,6 +328,7 @@
 			const file = e.kind === 'file';
 			items = [
 				e.kind === 'dir' ? { label: t('Open'), icon: FolderOpen, run: () => go(joinPath(path, e.name)) } : 'separator',
+				...(e.kind === 'dir' && canTerminal ? [{ label: t('Open terminal here'), icon: SquareTerminal, run: () => openTerminal(joinPath(path, e.name)) }] : []),
 				...(file && isText(e) ? [{ label: t('Edit'), icon: Pencil, disabled: ro, run: () => edit(joinPath(path, e.name)) }] : []),
 				...(file ? [{ label: t('Download'), icon: Download, run: () => api.files.download(joinPath(path, e.name), sc).catch(toasts.error.bind(toasts)) }] : []),
 				...(file && isArchive(e.name)
@@ -314,6 +363,7 @@
 			'separator',
 			...(path ? [{ label: t('Parent folder'), icon: ArrowUp, run: () => go(parentPath(path)) }] : []),
 			{ label: t('Refresh'), icon: RefreshCw, run: load },
+			...(canTerminal ? [{ label: t('Open terminal here'), icon: SquareTerminal, run: () => openTerminal(path) }] : []),
 			{ label: t('Copy path'), icon: ClipboardCopy, run: () => copyPath('') }
 		]);
 	}
@@ -396,6 +446,7 @@
 		{/each}
 		<div class="ml-auto flex items-center gap-1">
 			{#if path}<button class="btn btn-ghost btn-sm" onclick={() => go(parentPath(path))} title={t("Parent folder")}><ArrowUp size={13} /> ..</button>{/if}
+			{#if canTerminal}<button class="btn btn-ghost btn-icon btn-sm" onclick={() => openTerminal(path)} title={t("Open terminal here")}><SquareTerminal size={13} /></button>{/if}
 			<button class="btn btn-ghost btn-icon btn-sm" onclick={load} title={t("Refresh")}><RefreshCw size={13} /></button>
 		</div>
 	</div>

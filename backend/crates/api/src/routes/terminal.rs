@@ -2,7 +2,7 @@
 //! shell and hands over the PTY master; this side bridges it to the WebSocket (protocol from NeximusAgentCoder
 //! src/server/ws.rs: {t:"in"|"resize"} in, {t:"out"|"exit"} out).
 use crate::auth::{self, CurrentUser, Feature};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -24,6 +24,8 @@ struct Q {
     cols: Option<u16>,
     rows: Option<u16>,
     scope: Option<String>,
+    /// start folder: relative to the user's home (to / with scope=server), as the file manager shows it
+    cwd: Option<String>,
 }
 
 async fn terminal(State(state): State<AppState>, user: CurrentUser, Query(q): Query<Q>, ws: WebSocketUpgrade) -> AppResult<Response> {
@@ -37,7 +39,14 @@ async fn terminal(State(state): State<AppState>, user: CurrentUser, Query(q): Qu
     };
     let cols = q.cols.unwrap_or(120).clamp(10, 500);
     let rows = q.rows.unwrap_or(32).clamp(4, 300);
-    let (_, fd) = state.agent.call_fd(&user.username, Op::TerminalOpen { user: target.clone(), cols, rows }).await?;
+    let cwd = match q.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => {
+            cockpit_proto::validate::rel_path(c).map_err(AppError::bad)?;
+            Some(cockpit_proto::validate::clean_rel(c)).filter(|c| !c.is_empty())
+        }
+        None => None,
+    };
+    let (_, fd) = state.agent.call_fd(&user.username, Op::TerminalOpen { user: target.clone(), cols, rows, cwd }).await?;
     auth::audit(&state, Some(&user), "terminal.open", &target, "", "").await;
     Ok(ws.on_upgrade(move |socket| bridge(socket, fd)))
 }
